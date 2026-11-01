@@ -1,123 +1,62 @@
 {% extends "layout.html" %}
 {% block content %}
-<h2>Add Expense</h2>
-
-{% if visible_users|length > 1 %}
-<div class="card" style="margin-bottom:16px">
-  <form method="get" style="display:flex;gap:8px;align-items:center">
-    <label style="margin:0;font-weight:600">Visualizza dati di:</label>
-    <select name="target_user" onchange="this.form.submit()">
-      {% for u in visible_users %}
-      <option value="{{ u }}" {% if u == target_user %}selected{% endif %}>{{ u }}</option>
-      {% endfor %}
-    </select>
-  </form>
+<div class="page-heading">
+  <div><p class="eyebrow">IL TUO BILANCIO, A COLPO D’OCCHIO</p><h2>Spese di {{ month_name|capitalize }} <span>{{ month.split('_')[0] }}</span></h2><p class="muted">Tieni sotto controllo il mese, una spesa alla volta.</p></div>
+  <div class="page-controls">
+    {% if visible_users|length > 1 %}
+    <form method="get"><input type="hidden" name="month" value="{{ month }}"><label for="target-user">Account</label><select id="target-user" name="target_user" onchange="this.form.submit()">{% for u in visible_users %}<option value="{{ u }}" {% if u == target_user %}selected{% endif %}>{{ u }}</option>{% endfor %}</select></form>
+    {% endif %}
+    <form method="post"><input type="hidden" name="action" value="select_month"><input type="hidden" name="target_user" value="{{ target_user }}"><label for="selected-month">Mese</label><select id="selected-month" name="month" onchange="this.form.submit()">{% for m in range(1, 13) %}<option value="{{ month.split('_')[0] }}_{{ MONTHS_INDEX[m] }}" {% if m == month_num %}selected{% endif %}>{{ MONTHS_INDEX[m]|capitalize }}</option>{% endfor %}</select></form>
+  </div>
 </div>
-{% endif %}
 
-<div class="add-expense-layout">
-  <div class="add-expense-left">
-    <div class="card">
-      <h3>{{ month_name }}</h3>
-      <table class="attr-table">
-        <thead>
-          <tr>
-            <th>Attributo</th>
-            <th>Valore (€)</th>
-          </tr>
-        </thead>
-        <tbody>
-        {% for attr, value in zip(user_columns, data_row) %}
-        {% if attr != 'mese' %}
-        <tr class="{{ get_color_for_attribute(attr, value) }}">
-          <td>{{ attr }}</td>
-          <td class="val">{{ "%.2f"|format(value) }}</td>
+<div class="overview-grid">
+  <section class="overview-card"><span class="metric-label"><span class="metric-icon income-icon" aria-hidden="true">↙</span> Entrate del mese</span><strong class="entrate">€ {{ "%.2f"|format(overview.income) }}</strong><span class="muted">Tutte le entrate registrate</span></section>
+  <section class="overview-card"><span class="metric-label"><span class="metric-icon expense-icon" aria-hidden="true">↗</span> Uscite del mese</span><strong>€ {{ "%.2f"|format(overview.total) }}</strong><span class="muted">{{ overview.count }} spese · {{ overview.defaults }} da default</span></section>
+  <section class="overview-card balance-card"><span class="metric-label"><span class="metric-icon" aria-hidden="true">=</span> Saldo del mese</span><strong class="{{ 'delta-positivo' if overview.balance >= 0 else 'delta-negativo' }}">€ {{ "%.2f"|format(overview.balance) }}</strong><span class="muted">Entrate meno uscite</span></section>
+</div>
+
+<section class="month-insights" aria-label="Analisi del mese">
+  <div><span class="metric-label">Composizione delle uscite</span><div class="expense-split"><span>Fisse <b>€ {{ "%.2f"|format(overview.fixed) }}</b></span><span>Variabili <b>€ {{ "%.2f"|format(overview.variable) }}</b></span></div>
+    {% if overview.total > 0 and overview.fixed >= 0 and overview.variable >= 0 %}<div class="split-bar" aria-hidden="true"><span style="width:{{ (overview.fixed / overview.total * 100)|round(2) }}%"></span></div>{% endif %}
+  </div>
+  <div><span class="metric-label">Categoria principale</span>{% if overview.largest %}<p><b>{{ overview.largest[0]|replace('_', ' ')|capitalize }}</b> <span class="muted">· € {{ "%.2f"|format(overview.largest[1]) }}</span></p>{% else %}<p class="muted">Le tue categorie appariranno qui.</p>{% endif %}</div>
+  <div><span class="metric-label">Rispetto a {{ overview.previous_label }}</span>{% if overview.previous_total is not none %}<p><b>{{ "%+.2f"|format(overview.total - overview.previous_total) }} €</b> <span class="muted">di uscite</span></p><small class="muted">Confronto con l’intero mese precedente.</small>{% else %}<p class="muted">Nessun dato del mese precedente.</p>{% endif %}</div>
+</section>
+
+<div class="expense-workspace">
+  <div class="expense-ledger">
+    <section class="card category-card">
+      <div class="section-heading"><div><h3>Riepilogo per categoria</h3><p class="muted">Passa sul nome o toccalo per vedere le voci del mese.</p></div><div class="category-card-actions"><span class="period-badge">{{ month_name|capitalize }}</span><button type="button" id="toggle-category-table" class="table-expand-button" aria-expanded="false" aria-controls="category-table-scroll"><span class="expand-label">Espandi</span><span class="collapse-label" hidden>Riduci righe</span><span aria-hidden="true">⌄</span></button></div></div>
+      <div id="category-table-scroll" class="category-table-scroll" tabindex="0" role="region" aria-label="Categorie del mese"><table class="attr-table"><thead><tr><th scope="col">Categoria</th><th scope="col" class="val">Importo</th></tr></thead><tbody>
+      {% for attr, value in zip(user_columns, data_row) %}{% if attr != 'mese' %}
+        <tr class="{{ get_color_for_attribute(attr, value) }} {% if attr not in user_editable %}total-row{% endif %}">
+          <td>{% if attr in user_editable %}<button type="button" class="category-trigger" data-category="{{ attr }}" aria-expanded="false" aria-controls="category-popover">{{ attr|replace('_', ' ')|capitalize }} <span aria-hidden="true">↗</span></button>{% else %}{{ attr|replace('_', ' ')|capitalize }}{% endif %}</td>
+          <td class="val">€ {{ "%.2f"|format(value) }}</td>
         </tr>
-        {% endif %}
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
+      {% endif %}{% endfor %}
+      </tbody></table></div>
+    </section>
+
+    <section class="card recent-card">
+      <div class="section-heading"><div><h3>Ultime spese</h3><p class="muted">Le ultime 10 del mese selezionato, incluse quelle da default.</p></div><a class="text-link" href="{{ url_for('data_analysis_history', target_user=target_user, start_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num), end_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num)) }}">Storico completo ↗</a></div>
+      {% if recent_expenses %}<ol class="recent-list">{% for entry in recent_expenses %}<li><span class="transaction-icon" aria-hidden="true">↗</span><div class="transaction-detail"><strong>{{ entry.category|replace('_', ' ')|capitalize }} {% if entry.is_default %}<span class="default-badge">Default</span>{% endif %}</strong><p>{{ entry.note }}</p><small class="muted">Registrata il {{ entry.timestamp[8:10] }}/{{ entry.timestamp[5:7] }}/{{ entry.timestamp[:4] }} · {{ entry.timestamp[11:16] }}</small></div><strong class="transaction-amount">€ {{ "%.2f"|format(entry.amount) }}</strong></li>{% endfor %}</ol>
+      {% else %}<div class="dashboard-empty"><span aria-hidden="true">＋</span><h4>Il mese comincia da qui</h4><p class="muted">Aggiungi la prima spesa: ritroverai qui le ultime voci.</p></div>{% endif %}
+    </section>
   </div>
 
-  <div class="add-expense-right">
-    <div class="card">
-      <h3>Seleziona mese</h3>
-      <form method="post">
-        <input type="hidden" name="action" value="select_month">
-        <select name="month" onchange="this.form.submit()">
-          {% for m in range(1, 13) %}
-          <option value="{{ m }}" {% if m == month_num %}selected{% endif %}>{{ MONTHS_INDEX[m] }}</option>
-          {% endfor %}
-        </select>
-      </form>
-    </div>
-
-    <div class="card" id="expense-card">
-      <h3>Aggiungi spese per <strong>{{ month_name }}</strong></h3>
-      <form method="post" id="expense-form">
-        <input type="hidden" name="month" value="{{ month }}">
-        <input type="hidden" name="month_num" value="{{ month_num }}">
-
-        <div id="expense-boxes">
-          <div class="expense-box">
-            <div class="box-header">
-              <span class="box-number">1</span>
-              <button type="button" class="remove-btn" onclick="removeExpenseBox(this)">✕</button>
-            </div>
-            <div class="box-fields">
-              <div class="field-group">
-                <label>Attributo:</label>
-                <select name="attribute[]">
-                  {% for attr in user_editable %}
-                  <option value="{{ attr }}">{{ attr }}</option>
-                  {% endfor %}
-                </select>
-              </div>
-              <div class="field-group">
-                <label>Valore:</label>
-                <input type="number" step="0.1" name="value[]" required>
-              </div>
-              <div class="field-group">
-                <label>Nota:</label>
-                <input type="text" name="nota[]" placeholder="N/A">
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <button type="button" onclick="addExpenseBox()" class="add-row-btn">+ Add another</button>
-        <button type="submit" name="action" value="add_all" class="submit-all-btn">Insert all</button>
-      </form>
-    </div>
-  </div>
+  <aside class="card expense-entry" id="expense-card" aria-labelledby="entry-title">
+    <span class="eyebrow">AGGIUNGI UN MOVIMENTO</span><h3 id="entry-title">Una nuova spesa</h3><p class="muted">Stai registrando in {{ month_name|capitalize }} {{ month.split('_')[0] }}.</p>
+    <form method="post" id="expense-form">
+      <input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="target_user" value="{{ target_user }}">
+      <div id="expense-boxes"><div class="expense-box"><div class="box-header"><span class="box-number">Voce 1</span><button type="button" class="remove-btn" aria-label="Rimuovi voce 1" onclick="removeExpenseBox(this)">×</button></div>
+        <div class="box-fields"><label class="field-group">Categoria<select name="attribute[]">{% for attr in user_editable %}<option value="{{ attr }}" {% if loop.index == 2 %}selected{% endif %}>{{ attr|replace('_', ' ')|capitalize }}</option>{% endfor %}</select></label><label class="field-group">Importo (€)<input type="number" step="0.01" name="value[]" placeholder="0.00" required></label><label class="field-group">Nota <span class="muted">· facoltativa</span><input type="text" name="nota[]" placeholder="Es. spesa al supermercato"></label></div>
+      </div></div>
+      <button type="button" onclick="addExpenseBox()" class="add-row-btn">＋ Aggiungi un’altra voce</button><button type="submit" name="action" value="add_all" class="submit-all-btn">Salva spese <span aria-hidden="true">→</span></button>
+    </form>
+  </aside>
 </div>
-
-<script>
-function addExpenseBox() {
-  var container = document.getElementById('expense-boxes');
-  var boxes = container.querySelectorAll('.expense-box');
-  var template = boxes[0];
-  var newBox = template.cloneNode(true);
-  newBox.querySelectorAll('input, select').forEach(function(el) { el.value = ''; });
-  var num = boxes.length + 1;
-  newBox.querySelector('.box-number').textContent = num;
-  container.appendChild(newBox);
-  updateNumbers();
-}
-function removeExpenseBox(btn) {
-  var container = document.getElementById('expense-boxes');
-  var boxes = container.querySelectorAll('.expense-box');
-  if (boxes.length > 1) {
-    btn.closest('.expense-box').remove();
-    updateNumbers();
-  }
-}
-function updateNumbers() {
-  var container = document.getElementById('expense-boxes');
-  container.querySelectorAll('.expense-box').forEach(function(box, i) {
-    box.querySelector('.box-number').textContent = i + 1;
-  });
-}
-</script>
+<section id="category-popover" class="category-popover" hidden aria-labelledby="category-popover-title"><div class="section-heading"><div><small class="muted">{{ month_name|capitalize }} {{ month.split('_')[0] }}</small><h3 id="category-popover-title"></h3></div><button type="button" class="popover-close" aria-label="Chiudi dettagli categoria">×</button></div><div class="category-popover-body"></div></section>
+<script id="category-history-data" type="application/json">{{ category_history|tojson }}</script>
+<script src="{{ url_for('static', filename='js/add_expense.js') }}" defer></script>
 {% endblock %}

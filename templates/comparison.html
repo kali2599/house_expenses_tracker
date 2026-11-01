@@ -1,5 +1,6 @@
 {% extends "layout.html" %}
 {% block content %}
+{% macro money(value) -%}{{ "%.2f"|format(value) if value is not none else '—' }}{%- endmacro %}
 
 {% if visible_users|length > 1 %}
 <div class="card" style="margin-bottom:16px">
@@ -48,28 +49,28 @@
       {% endfor %}
     {% endif %}
   {% endfor %}
-  {% set avg_delta = (ns.tot_delta / sorted_months|length) | round(1) %}
+  {% set avg_delta = (ns.tot_delta / sorted_months|length) | round(2) %}
   <div class="stat-card stat-income">
     <span class="stat-label">Entrate totali</span>
-    <span class="stat-value">{{ "%.1f"|format(ns.tot_entrate) }}</span>
+    <span class="stat-value">{{ money(ns.tot_entrate) }}</span>
   </div>
   <div class="stat-card stat-expenses">
     <span class="stat-label">Uscite totali</span>
-    <span class="stat-value">{{ "%.1f"|format(ns.tot_uscite) }}</span>
+    <span class="stat-value">{{ money(ns.tot_uscite) }}</span>
   </div>
   <div class="stat-card stat-delta">
     <span class="stat-label">Delta medio</span>
-    <span class="stat-value">{{ "%.1f"|format(avg_delta) }}</span>
+    <span class="stat-value">{{ money(avg_delta) }}</span>
   </div>
   <div class="stat-card stat-best">
     <span class="stat-label">Migliore</span>
     <span class="stat-value">{{ ns.best_month }}</span>
-    <span class="stat-sub">{{ "%.1f"|format(ns.best_delta) }}</span>
+    <span class="stat-sub">{{ money(ns.best_delta) }}</span>
   </div>
   <div class="stat-card stat-worst">
     <span class="stat-label">Peggiore</span>
     <span class="stat-value">{{ ns.worst_month }}</span>
-    <span class="stat-sub">{{ "%.1f"|format(ns.worst_delta) }}</span>
+    <span class="stat-sub">{{ money(ns.worst_delta) }}</span>
   </div>
 </div>
 
@@ -98,9 +99,9 @@
       <tr data-attr="{{ attr }}">
         <td class="{{ get_color_for_attribute(attr) }}">{{ attr }}</td>
         {% for v in values %}
-        <td class="{{ get_color_for_attribute(attr, v) }}">{{ "%.1f"|format(v) }}</td>
+        <td class="{{ get_color_for_attribute(attr, v) }}">{{ money(v) }}</td>
         {% endfor %}
-        <td class="{{ get_color_for_attribute(attr, mean) }}">{{ "%.1f"|format(mean) }}</td>
+        <td class="{{ get_color_for_attribute(attr, mean) }}">{{ money(mean) }}</td>
         <td>
           {% if attr not in ('uscite_variabili','uscite_fisse','uscite_totali','delta') %}
           <button class="toggle-btn" onclick="toggleAttr(this)">Disable</button>
@@ -153,9 +154,9 @@
         {% for attr, values, mean, pct in rows %}
         <tr class="{{ get_color_for_attribute(attr, values[midx]) }}">
           <td>{{ attr }}</td>
-          <td class="r">{{ "%.1f"|format(values[midx]) }}</td>
+          <td class="r">{{ money(values[midx]) }}</td>
           <td class="r pct-of-total">
-            {%- if attr not in ('entrate','uscite_totali','delta') and ut_row and ut_row[1][midx] != 0 %}{{ "%.1f"|format(values[midx] / ut_row[1][midx] * 100) }}%
+            {%- if values[midx] is not none and attr not in ('entrate','uscite_totali','delta') and ut_row and ut_row[1][midx] != 0 %}{{ "%.1f"|format(values[midx] / ut_row[1][midx] * 100) }}%
             {%- else %}—{% endif -%}
           </td>
         </tr>
@@ -191,7 +192,7 @@
             {%- endif -%}
           </td>
           {% for v in values %}
-          <td>{{ "%.1f"|format(v) }}</td>
+          <td>{{ money(v) }}</td>
           {% endfor %}
           <td class="pct-cell{% if pct is not none and attr != 'entrate' %}{% if pct > 0 %} pct-negative{% elif pct < 0 %} pct-positive{% endif %}{% endif %}">
             {%- if pct is not none %}
@@ -219,7 +220,7 @@ var COMPUTED = ['uscite_variabili','uscite_fisse','uscite_totali','delta'];
 var MONTH_LABELS = {{ month_labels|tojson }};
 var CHART_ROWS = [
   {% for attr, values, mean, pct in rows %}
-  {attr: "{{ attr }}", values: {{ values|tojson }}, mean: {{ mean }}, pct: {{ pct if pct is not none else 'null' }}},
+  {attr: {{ attr|tojson }}, values: {{ values|tojson }}, mean: {{ mean }}, pct: {{ pct if pct is not none else 'null' }}},
   {% endfor %}
 ];
 var NUM_MONTHS = {{ sorted_months|length }};
@@ -371,12 +372,7 @@ function initCompare() {
   document.querySelectorAll('#compare-table tbody tr[data-attr]').forEach(function(row) {
     var attr = row.getAttribute('data-attr');
     tableRows[attr] = row;
-    var cells = row.querySelectorAll('td');
-    var vals = [];
-    for (var i = 0; i < numMonths; i++) {
-      vals.push(parseFloat(cells[i + 1].textContent) || 0);
-    }
-    baseValues[attr] = vals;
+    baseValues[attr] = getRow(attr).values;
   });
 }
 
@@ -391,7 +387,7 @@ function getColor(attr, value) {
 function getCurrentValue(attr, monthIdx) {
   var row = tableRows[attr];
   if (!row || row.classList.contains('disabled')) return 0;
-  return baseValues[attr][monthIdx];
+  return baseValues[attr][monthIdx] || 0;
 }
 
 function setCellValue(attr, monthIdx, value) {
@@ -399,7 +395,7 @@ function setCellValue(attr, monthIdx, value) {
   if (!row) return;
   var cells = row.querySelectorAll('td');
   var cell = cells[monthIdx + 1];
-  cell.textContent = value.toFixed(1);
+  cell.textContent = value.toFixed(2);
   cell.className = getColor(attr, value);
 }
 
@@ -412,7 +408,7 @@ function recalcMean(attr) {
     sum += parseFloat(cells[i + 1].textContent) || 0;
   }
   var mean = sum / numMonths;
-  cells[numMonths + 1].textContent = mean.toFixed(1);
+  cells[numMonths + 1].textContent = mean.toFixed(2);
   cells[numMonths + 1].className = getColor(attr, mean);
 }
 

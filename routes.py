@@ -1,11 +1,13 @@
-from flask import render_template, request, session, redirect, url_for, flash, send_from_directory
+from flask import g, render_template, request, session, redirect, url_for, flash, send_from_directory
 from datetime import datetime
 import os, functools, sqlite3, secrets, string, uuid, json
+import hashlib
+import time
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from config.settings import *
 from db.sql_manager import SQLManager, generate_user_db_sql
-from utils import parse_date_bound, get_color_for_attribute
+from utils import parse_date_bound, get_color_for_attribute, parse_amount
 
 
 # ─── Users DB ───
@@ -59,6 +61,7 @@ def can_view_user(target_username):
             SELECT COUNT(*) FROM group_members gm
             JOIN groups g ON g.id = gm.group_id
             WHERE gm.user_id = ? AND g.created_by = ? AND gm.status = 'accepted'
+                AND COALESCE(g.blocked, 0) = 0
         """, (target_id, user_id)).fetchone()[0]
         db.close()
         return count > 0
@@ -76,7 +79,7 @@ def get_visible_users():
         users = db.execute("""
             SELECT DISTINCT u.username FROM users u
             LEFT JOIN group_members gm ON gm.user_id = u.id AND gm.status = 'accepted'
-            LEFT JOIN groups g ON g.id = gm.group_id AND g.created_by = ?
+            LEFT JOIN groups g ON g.id = gm.group_id AND g.created_by = ? AND COALESCE(g.blocked, 0) = 0
             WHERE u.id = ? OR (g.id IS NOT NULL)
             ORDER BY u.username
         """, (user_id, user_id)).fetchall()
@@ -100,7 +103,7 @@ def get_db_for_user(target_username):
     if not os.path.isfile(target[0]):
         flash("Database utente non trovato.", "error")
         return None
-    return SQLManager(target[0])
+    return open_user_db(target[0], target_username)
 
 
 def get_user_list():
@@ -169,6 +172,16 @@ def current_month_key():
     """Return the real current month key, e.g. '2026_SETTEMBRE'."""
     now = datetime.now()
     return f"{now.year}_{MONTHS_INDEX[now.month]}"
+
+
+def validate_month_key(raw):
+    try:
+        year, name = raw.split('_')
+        if len(year) != 4 or not year.isdigit() or not 1 <= int(year) <= 9999 or name not in MONTH_NUMBER:
+            raise ValueError
+        return raw
+    except (AttributeError, ValueError):
+        raise ValueError("Mese non valido.") from None
 
 
 def normalize_attribute_history(raw_history, raw_variabili, raw_fisse, all_cols):
@@ -291,7 +304,29 @@ def effective_month_view(sm, target_user, month):
 # ─── DB helper ───
 
 def get_db():
-    return SQLManager(session.get('db_path'))
+    return open_user_db(session.get('db_path'), session.get('username'))
+
+
+def open_user_db(path, username):
+    sm = SQLManager(path)
+    g.setdefault('expense_connections', []).append(sm)
+    if sm.balance_flags_added:
+        raw_var, raw_fiss, raw_hist = get_user_attr_meta(username)
+        history = normalize_attribute_history(raw_hist, raw_var, raw_fiss, sm.get_column_names())
+        for month in sm.get_all_months():
+            for entry in sm.get_expenses_for_month(month):
+                info = history.get(entry[2])
+                if info and not attr_active_in(info['periods'], month_tuple(month)):
+                    sm.cursor.execute(
+                        "UPDATE registro_spese SET affects_balance = 0 WHERE id = ?", (entry[0],))
+        sm.commit()
+    return sm
+
+
+def editable_for_month(sm, username, month):
+    raw_var, raw_fiss, raw_hist = get_user_attr_meta(username)
+    history = normalize_attribute_history(raw_hist, raw_var, raw_fiss, sm.get_column_names())
+    return {'entrate'} | (set(get_effective_columns(history, month)) - set(ATTR_SYSTEM_COLUMNS))
 
 def parse_custom_lists(variabili_raw, fisse_raw, all_cols=None):
     """Parse stored custom attribute lists, falling back to the canonical column
@@ -372,15 +407,15 @@ def sync_default_months(sm, username, defaults=None):
         if not active_fisse:
             continue
         all_entries = sm.get_expenses_for_month(month)
-        manual_cats = {e[2] for e in all_entries if not e[6]}
-        default_entries = {e[2]: e for e in all_entries if e[6]}
+        manual_cats = {e[2] for e in all_entries if not e[6] and e[7]}
+        default_entries = {e[2]: e for e in all_entries if e[6] and e[7]}
         year, month_name = month.split('_')
         month_num = sm._get_month_number(month_name)
         mese_data = f"{month_num:02d}-{year}"
         for col in active_fisse:
             if col in manual_cats:
                 continue
-            target = float(defaults.get(col, 0.0))
+            target = parse_amount(defaults.get(col, 0.0))
             note = notes.get(col, 'Default')
             existing = default_entries.get(col)
             if existing:
@@ -411,9 +446,42 @@ def ensure_month(sm, month, defaults=None, username=None):
     sync_default_months(sm, username, defaults)
 
 
+def expense_dashboard(sm, month, columns, row, editable):
+    """Build the selected month's overview from active, balance-affecting entries."""
+    balances = dict(zip(columns, row))
+    history = {attr: [] for attr in editable}
+    for entry in sm.get_expenses_for_month(month):
+        if entry[7] and entry[2] in history:
+            history[entry[2]].append({
+                'id': entry[0], 'timestamp': entry[1], 'category': entry[2],
+                'note': entry[3], 'amount': entry[4], 'is_default': bool(entry[6])})
+    expenses = sorted((e for attr, entries in history.items() if attr != 'entrate'
+                       for e in entries), key=lambda e: e['id'], reverse=True)
+    largest = max(((attr, balances.get(attr, 0)) for attr in editable if attr != 'entrate'),
+                  key=lambda item: item[1], default=(None, 0))
+    year, number = month_tuple(month)
+    previous = f"{year if number > 1 else year - 1}_{MONTHS_INDEX[number - 1 if number > 1 else 12]}"
+    previous_row = sm.get_data_by_month(previous)
+    previous_total = (dict(zip(sm.get_column_names(), previous_row))['uscite_totali']
+                      if previous_row else None)
+    return dict(category_history=history, recent_expenses=expenses[:10],
+                overview=dict(income=balances.get('entrate', 0), total=balances.get('uscite_totali', 0),
+                              fixed=balances.get('uscite_fisse', 0), variable=balances.get('uscite_variabili', 0),
+                              balance=balances.get('delta', 0), count=len(expenses),
+                              defaults=sum(e['is_default'] for e in expenses),
+                              largest=largest if largest[1] > 0 else None,
+                              previous_total=previous_total,
+                              previous_label=previous.split('_')[1].capitalize()))
+
+
 # ─── Register all routes ───
 
 def register_routes(app):
+
+    @app.teardown_request
+    def close_expense_connections(error):
+        for sm in g.pop('expense_connections', []):
+            sm.close()
 
     # ─── Context processor ───
 
@@ -434,8 +502,21 @@ def register_routes(app):
 
     @app.before_request
     def ensure_year():
+        # Remove plaintext credentials left by registrations started on older versions.
+        session.pop('signup_password', None)
         if 'year' not in session:
             session['year'] = datetime.now().year
+        if session.get('user_id'):
+            db = get_users_db()
+            user = db.execute(
+                "SELECT username, db_path, role, blocked FROM users WHERE id = ?",
+                (session['user_id'],)).fetchone()
+            db.close()
+            if not user or user[3]:
+                session.clear()
+                flash("Sessione non valida. Accedi nuovamente.", "error")
+                return redirect(url_for('index'))
+            session.update(username=user[0], db_path=user[1], role=user[2])
 
 
     # ─── Auth routes ───
@@ -471,6 +552,9 @@ def register_routes(app):
             flash("Account bloccato. Contatta un amministratore.", "error")
             return render_template('login.html', current_year=session.get('year'))
 
+        year = session.get('year', datetime.now().year)
+        session.clear()
+        session['year'] = year
         session['user_id'] = user[0]
         session['username'] = user[1]
         session['db_path'] = user[3]
@@ -517,7 +601,6 @@ def register_routes(app):
 
         session['signup_user_id'] = user_id
         session['signup_username'] = username
-        session['signup_password'] = password
         return redirect(url_for('signup_configure'))
 
 
@@ -592,16 +675,6 @@ def register_routes(app):
             month_key = f"{year}_{MONTHS_INDEX[m]}"
             new_db.add_month_entry(month_key)
         new_db.close()
-
-        password = session.get('signup_password', '')
-        password_hash = generate_password_hash(password)
-        db_users = get_users_db()
-        db_users.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?",
-            (password_hash, user_id)
-        )
-        db_users.commit()
-        db_users.close()
 
         session['user_id'] = user_id
         session['username'] = username
@@ -693,6 +766,7 @@ def register_routes(app):
             db.execute("DELETE FROM group_members WHERE group_id = ?", (gid,))
         db.execute("DELETE FROM groups WHERE created_by = ?", (uid,))
         db.execute("DELETE FROM group_members WHERE user_id = ?", (uid,))
+        db.execute("DELETE FROM password_resets WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM users WHERE id = ?", (uid,))
         db.commit()
         db.close()
@@ -768,6 +842,8 @@ def register_routes(app):
         if request.method == 'POST':
             if is_blocked:
                 flash("Il gruppo è bloccato. Impossibile eseguire azioni.", "error")
+                db.close()
+                return redirect(url_for('admin_group_detail', gid=gid))
             else:
                 action = request.form.get('action', '')
 
@@ -1021,7 +1097,7 @@ def register_routes(app):
                     return redirect(url_for('profile', username=username))
 
                 try:
-                    sm = SQLManager(db_path)
+                    sm = open_user_db(db_path, username)
                     all_cols = sm.get_column_names()
                     history = normalize_attribute_history(
                         user_info[16], user_info[13], user_info[14], all_cols)
@@ -1068,7 +1144,7 @@ def register_routes(app):
                     return redirect(url_for('profile', username=username))
 
                 try:
-                    sm = SQLManager(db_path)
+                    sm = open_user_db(db_path, username)
                     all_cols = sm.get_column_names()
                     history = normalize_attribute_history(
                         user_info[16], user_info[13], user_info[14], all_cols)
@@ -1123,7 +1199,7 @@ def register_routes(app):
                     return redirect(url_for('profile', username=username))
 
                 try:
-                    sm = SQLManager(db_path)
+                    sm = open_user_db(db_path, username)
                     all_cols = sm.get_column_names()
                     history = normalize_attribute_history(
                         user_info[16], user_info[13], user_info[14], all_cols)
@@ -1150,7 +1226,7 @@ def register_routes(app):
                 history = None
                 sm = None
                 if os.path.isfile(user_info[3]):
-                    sm = SQLManager(user_info[3])
+                    sm = open_user_db(user_info[3], username)
                     all_cols = sm.get_column_names()
                     history = normalize_attribute_history(
                         user_info[16], user_info[13], user_info[14], all_cols)
@@ -1164,9 +1240,12 @@ def register_routes(app):
                     val = request.form.get(f'default_{col}', '').strip()
                     if val != '':
                         try:
-                            defaults[col] = float(val)
+                            defaults[col] = parse_amount(val)
                         except ValueError:
-                            pass
+                            sm.close()
+                            db.close()
+                            flash("Importo default non valido.", "error")
+                            return redirect(url_for('profile', username=username))
                     note = request.form.get(f'note_{col}', '').strip()
                     if note:
                         notes[col] = note
@@ -1189,7 +1268,7 @@ def register_routes(app):
         if is_own:
             all_cols = []
             if os.path.isfile(user_info[3]):
-                sm = SQLManager(user_info[3])
+                sm = open_user_db(user_info[3], username)
                 all_cols = sm.get_column_names()
                 sm.close()
             try:
@@ -1279,13 +1358,14 @@ def register_routes(app):
         if 'user_id' in session:
             return redirect(url_for('add_expense'))
 
-        step = request.args.get('step', 'username')
+        step = 'username'
         username = request.form.get('username', '').strip() or request.args.get('username', '').strip()
 
         if request.method == 'POST':
             action = request.form.get('action', '')
 
             if action == 'lookup':
+                session.pop('password_reset_token', None)
                 if not username:
                     flash("Inserisci lo username.", "error")
                     return render_template('forgot_password.html', step='username',
@@ -1314,6 +1394,7 @@ def register_routes(app):
                                        current_year=session.get('year'))
 
             elif action == 'answer':
+                session.pop('password_reset_token', None)
                 answer = request.form.get('answer', '').strip()
                 if not answer:
                     flash("Inserisci la risposta.", "error")
@@ -1324,7 +1405,7 @@ def register_routes(app):
 
                 db = get_users_db()
                 user = db.execute(
-                    "SELECT id, security_answer_hash FROM users WHERE username = ?",
+                    "SELECT id, security_answer_hash, password_hash FROM users WHERE username = ?",
                     (username,)
                 ).fetchone()
                 db.close()
@@ -1336,33 +1417,61 @@ def register_routes(app):
                                            security_question=request.form.get('security_question', ''),
                                            current_year=session.get('year'))
 
+                token = secrets.token_urlsafe(32)
+                db = get_users_db()
+                db.execute("DELETE FROM password_resets WHERE expires_at <= ? OR user_id = ?",
+                           (time.time(), user[0]))
+                db.execute(
+                    "INSERT INTO password_resets (token_hash, user_id, password_hash, expires_at) VALUES (?, ?, ?, ?)",
+                    (hashlib.sha256(token.encode()).hexdigest(), user[0], user[2], time.time() + 600))
+                db.commit()
+                db.close()
+                session['password_reset_token'] = token
                 return render_template('forgot_password.html', step='reset',
                                        username=username, current_year=session.get('year'))
 
             elif action == 'reset':
+                token_hash = hashlib.sha256(session.get('password_reset_token', '').encode()).hexdigest()
+                db = get_users_db()
+                # Serialize token consumption so a token cannot be reused by concurrent requests.
+                db.execute("BEGIN IMMEDIATE")
+                grant = db.execute(
+                    "SELECT u.id FROM password_resets r JOIN users u ON u.id = r.user_id "
+                    "WHERE r.token_hash = ? AND r.expires_at > ? AND u.username = ? "
+                    "AND r.password_hash = u.password_hash",
+                    (token_hash, time.time(), username)).fetchone()
+                if not grant:
+                    db.close()
+                    session.pop('password_reset_token', None)
+                    flash("Verifica di recupero non valida o scaduta. Riprova.", "error")
+                    return redirect(url_for('forgot_password'))
                 new_password = request.form.get('new_password', '')
                 confirm_password = request.form.get('confirm_password', '')
 
                 if not new_password or not confirm_password:
+                    db.close()
                     flash("Compila tutti i campi.", "error")
                     return render_template('forgot_password.html', step='reset',
                                            username=username, current_year=session.get('year'))
 
                 if new_password != confirm_password:
+                    db.close()
                     flash("Le password non corrispondono.", "error")
                     return render_template('forgot_password.html', step='reset',
                                            username=username, current_year=session.get('year'))
 
                 if len(new_password) < 6:
+                    db.close()
                     flash("La password deve avere almeno 6 caratteri.", "error")
                     return render_template('forgot_password.html', step='reset',
                                            username=username, current_year=session.get('year'))
 
-                db = get_users_db()
                 new_hash = generate_password_hash(new_password)
-                db.execute("UPDATE users SET password_hash=? WHERE username=?", (new_hash, username))
+                db.execute("UPDATE users SET password_hash=? WHERE id=?", (new_hash, grant[0]))
+                db.execute("DELETE FROM password_resets WHERE user_id = ?", (grant[0],))
                 db.commit()
                 db.close()
+                session.pop('password_reset_token', None)
                 flash("Password reimpostata. Ora puoi accedere.", "success")
                 return redirect(url_for('index'))
 
@@ -1420,15 +1529,49 @@ def register_routes(app):
             month_raw = request.form.get('month')
             action = request.form.get('action', '')
 
-            if month_raw:
-                if '_' in month_raw:
-                    month = month_raw
-                    month_name = month.split('_')[1]
-                    month_num = int(request.form.get('month_num', month_num))
-                elif month_raw.isdigit():
-                    month_num = int(month_raw)
-                    month_name = MONTHS_INDEX[month_num]
-                    month = f"{year}_{month_name}"
+            try:
+                if month_raw:
+                    if '_' in month_raw:
+                        month = validate_month_key(month_raw)
+                        month_name = month.split('_')[1]
+                        month_num = MONTH_NUMBER[month_name]
+                    else:
+                        month_num = int(month_raw)
+                        month_name = MONTHS_INDEX[month_num]
+                        month = f"{year}_{month_name}"
+            except (ValueError, KeyError):
+                flash("Mese non valido.", "error")
+                return redirect(url_for('add_expense', target_user=target_user))
+
+            if action in ('add', 'add_all'):
+                if action == 'add':
+                    attributes = [request.form.get('attribute', '')]
+                    values = [request.form.get('value', '')]
+                    notes = [request.form.get('nota', '')]
+                else:
+                    attributes = request.form.getlist('attribute[]')
+                    values = request.form.getlist('value[]')
+                    notes = request.form.getlist('nota[]')
+                try:
+                    if not attributes or len(attributes) != len(values) or len(values) != len(notes):
+                        raise ValueError("Dati spese incompleti.")
+                    editable = editable_for_month(sm, target_user, month)
+                    if any(attr not in editable for attr in attributes):
+                        raise ValueError("Attributo non modificabile per il mese selezionato.")
+                    amounts = [parse_amount(raw) for raw in values]
+                except ValueError as exc:
+                    flash(str(exc), "error")
+                    return redirect(url_for('add_expense', month=month, target_user=target_user))
+
+                ensure_month(sm, month, defaults=default_fisse, username=target_user)
+                mese_data = f"{month_num:02d}-{month.split('_')[0]}"
+                with sm.conn:
+                    for attr, amount, note in zip(attributes, amounts, notes):
+                        old_val = sm.get_value_by_attrANDmonth(month, attr)
+                        sm.insert_expense_in_registry(attr, note.strip() or 'N/A', amount, mese_data)
+                        sm.update_value_by_attrANDmonth(month, attr, round(old_val + amount, 2))
+                flash(f"{len(attributes)} spese aggiunte!", "success")
+                return redirect(url_for('add_expense', month=month, target_user=target_user))
 
             if action == 'select_month':
                 ensure_month(sm, month, defaults=default_fisse, username=target_user)
@@ -1437,45 +1580,17 @@ def register_routes(app):
                     month_name=month_name, month_num=month_num, data_row=ordered,
                     visible_users=visible_users, target_user=target_user,
                     user_columns=columns, user_editable=editable,
-                    current_year=year)
-
-            if action == 'add':
-                attribute = request.form.get('attribute')
-                value = round(float(request.form.get('value', 0)), 1)
-                nota = request.form.get('nota', '').strip() or 'N/A'
-                mese_data = f"{month_num:02d}-{month.split('_')[0]}"
-                sm.insert_expense_in_registry(attribute, nota, value, mese_data)
-                old_val = sm.get_value_by_attrANDmonth(month, attribute)
-                sm.update_value_by_attrANDmonth(month, attribute, old_val + value)
-                sm.commit()
-                flash("Spesa aggiunta!", "success")
-                return redirect(url_for('add_expense', month=month, target_user=target_user))
-
-            if action == 'add_all':
-                attributes = request.form.getlist('attribute[]')
-                values = request.form.getlist('value[]')
-                notes = request.form.getlist('nota[]')
-                for attr, val_raw, nota_raw in zip(attributes, values, notes):
-                    val = round(float(val_raw), 1)
-                    nota = nota_raw.strip() or 'N/A'
-                    mese_data = f"{month_num:02d}-{month.split('_')[0]}"
-                    sm.insert_expense_in_registry(attr, nota, val, mese_data)
-                    old_val = sm.get_value_by_attrANDmonth(month, attr)
-                    sm.update_value_by_attrANDmonth(month, attr, old_val + val)
-                sm.commit()
-                flash(f"{len(attributes)} spese aggiunte!", "success")
-                return redirect(url_for('add_expense', month=month, target_user=target_user))
+                    current_year=year, **expense_dashboard(sm, month, columns, ordered, editable))
 
         month_param = request.args.get('month')
-        if month_param and '_' in month_param:
-            parts = month_param.split('_')
-            if parts[1] in MONTHS_INDEX.values():
-                month = month_param
-                month_name = parts[1]
-                for num, name in MONTHS_INDEX.items():
-                    if name == month_name:
-                        month_num = num
-                        break
+        if month_param:
+            try:
+                month = validate_month_key(month_param)
+                month_name = month.split('_')[1]
+                month_num = MONTH_NUMBER[month_name]
+            except ValueError:
+                flash("Mese non valido.", "error")
+                return redirect(url_for('add_expense', target_user=target_user))
 
         ensure_month(sm, month, defaults=default_fisse, username=target_user)
         columns, ordered, editable = effective_month_view(sm, target_user, month)
@@ -1483,7 +1598,7 @@ def register_routes(app):
             month_name=month_name, month_num=month_num, data_row=ordered,
             visible_users=visible_users, target_user=target_user,
             user_columns=columns, user_editable=editable,
-            current_year=year)
+            current_year=year, **expense_dashboard(sm, month, columns, ordered, editable))
 
 
     # ─── Data Analysis / Comparison ───
@@ -1531,21 +1646,19 @@ def register_routes(app):
             values = []
             for m in sorted_months:
                 row = months_data.get(m)
-                if not row:
-                    continue
-                d = dict(zip(phys, row))
+                d = dict(zip(phys, row)) if row else {}
                 visible = (not is_user_attr) or attr_active_in(history[attr]['periods'], month_tuple(m))
                 val = d.get(attr)
-                if visible and val is not None:
-                    values.append(round(float(val), 2))
-            if values:
-                mean = round(sum(values) / len(values), 2)
+                values.append(round(float(val), 2) if visible and val is not None else None)
+            available = [v for v in values if v is not None]
+            if available:
+                mean = round(sum(available) / len(available), 2)
                 pct = None
-                if len(values) >= 2:
-                    if values[0] == 0:
-                        pct = 1e10 if values[-1] > 0 else (-1e10 if values[-1] < 0 else 0.0)
+                if len(available) >= 2:
+                    if available[0] == 0:
+                        pct = 1e10 if available[-1] > 0 else (-1e10 if available[-1] < 0 else 0.0)
                     else:
-                        pct = round(((values[-1] - values[0]) / values[0]) * 100, 1)
+                        pct = round(((available[-1] - available[0]) / available[0]) * 100, 1)
                 rows.append((attr, values, mean, pct))
 
         month_labels = []
@@ -1555,9 +1668,8 @@ def register_routes(app):
             month_labels.append(f"{mn.capitalize()} {y}")
             month_short_labels.append(mn[:3].capitalize())
 
-        active = get_active_attrs(history)
-        user_variabili = [a for a in active if history[a]['type'] == 'variabile']
-        user_fisse = [a for a in active if history[a]['type'] == 'fisso']
+        user_variabili = [a for a in history if history[a]['type'] == 'variabile']
+        user_fisse = [a for a in history if history[a]['type'] == 'fisso']
         return render_template('comparison.html', months=all_sorted,
             selected=selected, sorted_months=sorted_months,
             rows=rows, month_labels=month_labels,
@@ -1714,28 +1826,37 @@ def register_routes(app):
             return redirect(url_for('data_analysis_history'))
 
         try:
-            new_importo = round(float(new_importo_raw), 2)
+            new_importo = parse_amount(new_importo_raw)
         except ValueError:
             flash("Importo non valido.", "error")
             return redirect(url_for('data_analysis_history'))
 
-        result = sm.update_expense_in_registry(expense_id, new_nota, new_importo)
-        if not result:
+        expense = sm.cursor.execute(
+            "SELECT categoria, importo, data, affects_balance FROM registro_spese WHERE id = ?",
+            (expense_id,)).fetchone()
+        if not expense:
             flash("Spesa non trovata.", "error")
             return redirect(url_for('data_analysis_history'))
-
-        old_categoria, old_importo, data = result
-
-        if new_importo != old_importo:
-            month_num = int(data[:2])
-            month_year = data[3:]
-            month_key = f"{month_year}_{MONTHS_INDEX[month_num]}"
+        category, old_importo, data, affects_balance = expense
+        month_key = f"{data[3:]}_{MONTHS_INDEX[int(data[:2])]}"
+        if category not in (set(sm.get_column_names()) - set(SQL_ATTRIBUTES_NOT_EDITABLE)):
+            flash("Attributo non modificabile.", "error")
+            return redirect(url_for('data_analysis_history'))
+        if affects_balance and category not in editable_for_month(sm, target_user, month_key):
+            flash("Attributo non modificabile per il mese selezionato.", "error")
+            return redirect(url_for('data_analysis_history'))
+        if affects_balance:
             ensure_month(sm, month_key, defaults=get_default_fisse_for_user(target_user), username=target_user)
-            current_val = sm.get_value_by_attrANDmonth(month_key, old_categoria)
-            delta = new_importo - old_importo
-            sm.update_value_by_attrANDmonth(month_key, old_categoria, round(current_val + delta, 2))
+        with sm.conn:
+            # An explicit edit turns a default into a manual transaction.
+            sm.cursor.execute(
+                "UPDATE registro_spese SET nota = ?, importo = ?, is_default = 0 WHERE id = ?",
+                (new_nota, new_importo, expense_id))
+            if affects_balance:
+                current_val = sm.get_value_by_attrANDmonth(month_key, category)
+                sm.update_value_by_attrANDmonth(
+                    month_key, category, round(current_val + new_importo - old_importo, 2))
 
-        sm.commit()
         flash("Spesa modificata con successo!", "success")
 
         start_raw = request.form.get('start_date', '').strip()
@@ -1762,7 +1883,7 @@ def register_routes(app):
             return redirect(url_for('data_analysis_history'))
 
         expense = sm.cursor.execute(
-            "SELECT categoria, importo, data FROM registro_spese WHERE id = ?",
+            "SELECT categoria, importo, data, affects_balance FROM registro_spese WHERE id = ?",
             (expense_id,)
         ).fetchone()
 
@@ -1770,17 +1891,22 @@ def register_routes(app):
             flash("Spesa non trovata.", "error")
             return redirect(url_for('data_analysis_history'))
 
-        category, amount, data = expense
-        sm.cursor.execute("DELETE FROM registro_spese WHERE id = ?", (expense_id,))
+        category, amount, data, affects_balance = expense
+        month_key = f"{data[3:]}_{MONTHS_INDEX[int(data[:2])]}"
+        if category not in (set(sm.get_column_names()) - set(SQL_ATTRIBUTES_NOT_EDITABLE)):
+            flash("Attributo non modificabile.", "error")
+            return redirect(url_for('data_analysis_history'))
+        if affects_balance and category not in editable_for_month(sm, target_user, month_key):
+            flash("Attributo non modificabile per il mese selezionato.", "error")
+            return redirect(url_for('data_analysis_history'))
+        if affects_balance:
+            ensure_month(sm, month_key, defaults=get_default_fisse_for_user(target_user), username=target_user)
+        with sm.conn:
+            sm.cursor.execute("DELETE FROM registro_spese WHERE id = ?", (expense_id,))
+            if affects_balance:
+                cur_val = sm.get_value_by_attrANDmonth(month_key, category)
+                sm.update_value_by_attrANDmonth(month_key, category, round(cur_val - amount, 2))
 
-        month_num = int(data[:2])
-        month_year = data[3:]
-        month_key = f"{month_year}_{MONTHS_INDEX[month_num]}"
-        ensure_month(sm, month_key, defaults=get_default_fisse_for_user(target_user), username=target_user)
-        cur_val = sm.get_value_by_attrANDmonth(month_key, category)
-        sm.update_value_by_attrANDmonth(month_key, category, round(cur_val - amount, 2))
-
-        sm.commit()
         flash("Spesa eliminata con successo!", "success")
 
         start_raw = request.form.get('start_date', '').strip()

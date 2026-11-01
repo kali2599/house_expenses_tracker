@@ -4,7 +4,7 @@
 Web application per tracciare spese domestiche. Interfaccia Flask + SQLite, UI in italiano.
 
 ## Features
-- **Add Expense** — Inserimento multiplo spese con attributo, importo, nota. Tabella riepilogativa mensile.
+- **Spese** — Riepilogo mensile di entrate, uscite e saldo, analisi sintetica e ultime 10 spese del mese. Dettaglio dei movimenti per categoria al passaggio del mouse, al focus o al tocco. Inserimento multiplo con categoria, importo e nota.
 - **Data Analysis / Tracciamento** — Seleziona uno o piu attributi, visualizza andamento su linea chart + tabella dati.
 - **Data Analysis / Confronto** — Griglia mesi multi-selezione, statistiche riassuntive (entrate/uscite/delta), 4 tab: Tabella, Grafici, Analisi per mese, Variazione %.
 - **Data Analysis / Storico** — Storico completo con filtri data, modifica ed eliminazione spese.
@@ -77,3 +77,17 @@ Il volume Docker `house_data` preserva database e foto profilo tra i restart.
 | `static/css/style.css` | CSS |
 | `data/` | Database utente e upload (gitignored) |
 | `Dockerfile` | Containerizzazione Docker |
+
+## Test di regressione
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+I test usano database temporanei e non modificano i dati dell'applicazione.
+
+All'avvio viene creata la tabella dei token di recupero password. Al primo accesso,
+i database utente esistenti vengono aggiornati automaticamente: i trigger conservano
+i centesimi, i totali vengono ricalcolati dai saldi delle categorie e le transazioni
+di categorie inattive vengono contrassegnate come escluse dal saldo. I centesimi già
+persi per arrotondamenti precedenti non possono essere ricostruiti automaticamente.

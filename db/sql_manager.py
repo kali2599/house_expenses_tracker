@@ -1,24 +1,60 @@
+import re
 import sqlite3
 from config import settings
 from datetime import datetime
+from utils import parse_amount
 
 class SQLManager:
     
     def __init__(self, database):
+        self.balance_flags_added = False
         self.conn = sqlite3.connect(database)
         self.cursor = self.conn.cursor()
         table = self.cursor.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='registro_spese'"
         ).fetchone()
         if table:
-            try:
-                self.cursor.execute("ALTER TABLE registro_spese ADD COLUMN is_default INTEGER DEFAULT 0")
-            except sqlite3.OperationalError:
-                pass
-            self.cursor.execute(
-                "UPDATE registro_spese SET is_default = 1 WHERE nota = 'Default' AND is_default = 0"
-            )
-            self.conn.commit()
+            registry_cols = {c[1] for c in self.cursor.execute("PRAGMA table_info(registro_spese)")}
+            current_triggers = self.cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'update_month_totals'"
+            ).fetchone()
+            if not {'is_default', 'affects_balance'} <= registry_cols or not current_triggers:
+                try:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    if 'is_default' not in registry_cols:
+                        self.cursor.execute("ALTER TABLE registro_spese ADD COLUMN is_default INTEGER DEFAULT 0")
+                        self.cursor.execute("UPDATE registro_spese SET is_default = 1 WHERE nota = 'Default'")
+                    if 'affects_balance' not in registry_cols:
+                        self.balance_flags_added = True
+                        self.cursor.execute(
+                            "ALTER TABLE registro_spese ADD COLUMN affects_balance INTEGER NOT NULL DEFAULT 1")
+                    self._upgrade_totals_triggers()
+                    self.conn.commit()
+                except Exception:
+                    self.conn.rollback()
+                    self.conn.close()
+                    raise
+
+    def _upgrade_totals_triggers(self):
+        """Upgrade legacy triggers once, retaining their historical category types."""
+        triggers = dict(self.cursor.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'spese_mensili'"
+        ).fetchall())
+        if 'update_month_totals' in triggers:
+            return
+        lists = []
+        for name in ('update_uscite_variabili', 'update_uscite_fisse'):
+            sql = triggers.get(name, '')
+            match = re.search(r'AFTER\s+UPDATE\s+OF\s+(.*?)\s+ON\s+spese_mensili', sql, re.I | re.S)
+            if not match:
+                raise ValueError("Impossibile riconoscere i trigger contabili esistenti.")
+            columns = [c.strip().strip('"') for c in match.group(1).split(',')]
+            for col in columns:
+                self._validate_attribute(col)
+            lists.append(columns)
+        self._recreate_triggers(*lists)
+        # The new triggers recalculate from source balances, repairing old totals.
+        self.cursor.execute("UPDATE spese_mensili SET entrate = entrate")
 
 
     def _validate_attribute(self, attribute):
@@ -53,21 +89,26 @@ class SQLManager:
 
     def get_value_by_attrANDmonth(self, month, attribute):
         self._validate_attribute(attribute)
-        data = self.cursor.execute(f"SELECT {attribute} FROM spese_mensili WHERE mese = ?", (month,)).fetchone()[0]
+        data = self.cursor.execute(f'SELECT "{attribute}" FROM spese_mensili WHERE mese = ?', (month,)).fetchone()[0]
         return round(float(data),2)
 
 
     def update_value_by_attrANDmonth(self, month, attribute, new_value):
         self._validate_attribute(attribute)
-        self.cursor.execute(f"UPDATE spese_mensili SET {attribute} = ? WHERE mese = ?", (new_value, month))
+        if attribute in settings.SQL_ATTRIBUTES_NOT_EDITABLE:
+            raise ValueError("Attributo non modificabile.")
+        self.cursor.execute(f'UPDATE spese_mensili SET "{attribute}" = ? WHERE mese = ?', (parse_amount(new_value), month))
 
 
     def insert_expense_in_registry(self, category, nota, amount, mese_data=None, is_default=0):
+        self._validate_attribute(category)
+        if category in settings.SQL_ATTRIBUTES_NOT_EDITABLE:
+            raise ValueError("Attributo non modificabile.")
         ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         self.cursor.execute(
             "INSERT INTO registro_spese (timestamp, categoria, nota, importo, data, is_default) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (ts, category, nota, amount, mese_data, is_default))
+            (ts, category, nota, parse_amount(amount), mese_data, is_default))
 
 
     def check_month_exists(self, month) -> bool:
@@ -76,32 +117,26 @@ class SQLManager:
     
 
     def add_month_entry(self, month, default_fisse=None, default_notes=None):
-        columns_info = self.cursor.execute("PRAGMA table_info(spese_mensili)").fetchall()
-        columns = [col[1] for col in columns_info]
-        columns_str = ', '.join(columns)
+        columns = self.get_column_names()
+        columns_str = ', '.join(f'"{c}"' for c in columns)
         placeholders = ', '.join(['?'] * len(columns))
-        default_fisse = default_fisse or {}
         default_notes = default_notes or {}
-        values = [month]
-        for col in columns[1:]:
-            if col in default_fisse:
-                try:
-                    values.append(float(default_fisse[col]))
-                except (TypeError, ValueError):
-                    values.append(0.0)
-            else:
-                values.append(0)
-        query = f"INSERT INTO spese_mensili ({columns_str}) VALUES ({placeholders})"
-        self.cursor.execute(query, tuple(values))
-        if default_fisse:
+        defaults = {}
+        for col, raw in (default_fisse or {}).items():
+            self._validate_attribute(col)
+            if col in settings.SQL_SYSTEM_COLUMNS:
+                raise ValueError("Attributo default non valido.")
+            defaults[col] = parse_amount(raw)
+        values = [month] + [defaults.get(col, 0) for col in columns[1:]]
+        with self.conn:
+            self.cursor.execute(
+                f"INSERT INTO spese_mensili ({columns_str}) VALUES ({placeholders})", values)
             year, month_name = month.split('_')
-            month_num = self._get_month_number(month_name)
-            mese_data = f"{month_num:02d}-{year}"
-            for col, val in default_fisse.items():
-                if val and float(val) != 0.0:
-                    note = default_notes.get(col, 'Default')
-                    self.insert_expense_in_registry(col, note, float(val), mese_data, is_default=1)
-        self.commit()
+            mese_data = f"{self._get_month_number(month_name):02d}-{year}"
+            for col, val in defaults.items():
+                if val:
+                    self.insert_expense_in_registry(
+                        col, default_notes.get(col, 'Default'), val, mese_data, is_default=1)
 
 
     def commit(self):
@@ -149,7 +184,7 @@ class SQLManager:
     
     def get_registro_entries(self, start_date=None, end_date=None):
         """Get entries from registro_spese filtered by optional date range on `data` column (YYYY-MM-DD or YYYY-MM)"""
-        query = "SELECT id, timestamp, categoria, nota, importo, data FROM registro_spese"
+        query = "SELECT id, timestamp, categoria, nota, importo, data, affects_balance FROM registro_spese"
         params = []
         conditions = []
         if start_date:
@@ -186,7 +221,7 @@ class SQLManager:
         month_num = self._get_month_number(month_name)
         mese_data = f"{month_num:02d}-{year}"
         return self.cursor.execute(
-            "SELECT id, timestamp, categoria, nota, importo, data, is_default "
+            "SELECT id, timestamp, categoria, nota, importo, data, is_default, affects_balance "
             "FROM registro_spese WHERE data = ? ORDER BY id DESC",
             (mese_data,)
         ).fetchall()
@@ -232,58 +267,17 @@ class SQLManager:
 
 
     def _drop_all_triggers(self):
-        """Drop all computed-column triggers for spese_mensili."""
-        for name in ['update_uscite_variabili', 'update_uscite_fisse',
-                     'update_uscite_totali', 'update_delta']:
-            self.cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
-
+        for name in ('update_uscite_variabili', 'update_uscite_fisse',
+                     'update_uscite_totali', 'update_delta',
+                     'update_month_totals', 'insert_month_totals'):
+            self.cursor.execute(f'DROP TRIGGER IF EXISTS "{name}"')
 
     def _recreate_triggers(self, variabili, fisse):
-        """Recreate the computed-column triggers with the provided attribute lists."""
+        for col in variabili + fisse:
+            self._validate_attribute(col)
         self._drop_all_triggers()
-        variabili_update = ' + '.join([f'(new."{v}" - old."{v}")' for v in variabili])
-        fisse_update = ' + '.join([f'(new."{f}" - old."{f}")' for f in fisse])
-        variabili_trigger_cols = ', '.join(variabili)
-        fisse_trigger_cols = ', '.join(fisse)
-
-        self.cursor.executescript(f"""
-CREATE TRIGGER update_uscite_variabili AFTER UPDATE OF {variabili_trigger_cols}
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_variabili = ROUND(uscite_variabili + {variabili_update}, 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_uscite_fisse AFTER UPDATE OF {fisse_trigger_cols}
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_fisse = ROUND(uscite_fisse + {fisse_update}, 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_uscite_totali AFTER UPDATE OF uscite_variabili, uscite_fisse
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_totali = ROUND(uscite_totali + (new.uscite_variabili - old.uscite_variabili) + (new.uscite_fisse - old.uscite_fisse), 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_delta AFTER UPDATE OF uscite_totali, entrate
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET delta = ROUND(entrate - uscite_totali, 1)
-WHERE mese = old.mese;
-END;
-""")
-        self.commit()
+        for statement in totals_trigger_statements(variabili, fisse):
+            self.cursor.execute(statement)
 
 
     def add_attribute(self, name, attr_type, variabili, fisse):
@@ -333,6 +327,12 @@ END;
                     f'UPDATE spese_mensili SET "{name}" = 0 WHERE mese IN ({placeholders})',
                     tuple(affected)
                 )
+                for month in affected:
+                    year, month_name = month.split('_')
+                    mese_data = f"{self._get_month_number(month_name):02d}-{year}"
+                    self.cursor.execute(
+                        "UPDATE registro_spese SET affects_balance = 0 WHERE categoria = ? AND data = ?",
+                        (name, mese_data))
                 self.commit()
 
 
@@ -374,18 +374,32 @@ END;
         return (int(year), months_map.get(month_name.upper(), 0))
 
 
+def totals_trigger_statements(variabili, fisse):
+    """Use the same cent-precision accounting for inserts, edits and migrations."""
+    variable_sum = ' + '.join(f'COALESCE("{v}", 0)' for v in variabili) or '0'
+    fixed_sum = ' + '.join(f'COALESCE("{f}", 0)' for f in fisse) or '0'
+    total = f'ROUND(({variable_sum}) + ({fixed_sum}), 2)'
+    assignments = f"""
+        uscite_variabili = ROUND({variable_sum}, 2),
+        uscite_fisse = ROUND({fixed_sum}, 2),
+        uscite_totali = {total},
+        delta = ROUND(COALESCE(entrate, 0) - {total}, 2)
+    """
+    editable = ', '.join(f'"{c}"' for c in ['entrate'] + variabili + fisse)
+    return [f"""
+CREATE TRIGGER {name} AFTER {event} ON spese_mensili
+FOR EACH ROW BEGIN
+    UPDATE spese_mensili SET {assignments} WHERE mese = NEW.mese;
+END;
+""" for name, event in [('insert_month_totals', 'INSERT'),
+                           ('update_month_totals', f'UPDATE OF {editable}')]]
+
+
 def generate_user_db_sql(variabili, fisse):
-    """Generate SQL to create a user's spese_mensili table with custom columns and triggers."""
-    variabili_cols = ', '.join([f'"{v}" REAL' for v in variabili])
-    fisse_cols = ', '.join([f'"{f}" REAL' for f in fisse])
-
-    variabili_update = ' + '.join([f'(new."{v}" - old."{v}")' for v in variabili])
-    fisse_update = ' + '.join([f'(new."{f}" - old."{f}")' for f in fisse])
-
-    variabili_trigger_cols = ', '.join(variabili)
-    fisse_trigger_cols = ', '.join(fisse)
-
-    sql = f"""
+    """Generate a per-user schema and trigger-maintained monthly totals."""
+    variabili_cols = ', '.join(f'"{v}" REAL DEFAULT 0' for v in variabili)
+    fisse_cols = ', '.join(f'"{f}" REAL DEFAULT 0' for f in fisse)
+    return f"""
 CREATE TABLE registro_spese (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -393,54 +407,17 @@ CREATE TABLE registro_spese (
     nota TEXT,
     importo REAL,
     data TEXT,
-    is_default INTEGER DEFAULT 0
+    is_default INTEGER DEFAULT 0,
+    affects_balance INTEGER NOT NULL DEFAULT 1
 );
-
 CREATE TABLE spese_mensili (
     mese TEXT PRIMARY KEY,
-    entrate REAL,
+    entrate REAL DEFAULT 0,
     {variabili_cols},
-    uscite_variabili REAL,
+    uscite_variabili REAL DEFAULT 0,
     {fisse_cols},
-    uscite_fisse REAL,
-    uscite_totali REAL,
-    delta REAL
+    uscite_fisse REAL DEFAULT 0,
+    uscite_totali REAL DEFAULT 0,
+    delta REAL DEFAULT 0
 );
-
-CREATE TRIGGER update_uscite_variabili AFTER UPDATE OF {variabili_trigger_cols}
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_variabili = ROUND(uscite_variabili + {variabili_update}, 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_uscite_fisse AFTER UPDATE OF {fisse_trigger_cols}
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_fisse = ROUND(uscite_fisse + {fisse_update}, 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_uscite_totali AFTER UPDATE OF uscite_variabili, uscite_fisse
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET uscite_totali = ROUND(uscite_totali + (new.uscite_variabili - old.uscite_variabili) + (new.uscite_fisse - old.uscite_fisse), 1)
-WHERE mese = old.mese;
-END;
-
-CREATE TRIGGER update_delta AFTER UPDATE OF uscite_totali, entrate
-ON spese_mensili
-FOR EACH ROW
-BEGIN
-UPDATE spese_mensili
-SET delta = ROUND(entrate - uscite_totali, 1)
-WHERE mese = old.mese;
-END;
-"""
-    return sql
+""" + '\n'.join(totals_trigger_statements(variabili, fisse))

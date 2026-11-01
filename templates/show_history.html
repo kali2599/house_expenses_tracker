@@ -90,11 +90,11 @@
     </tr>
     {% set ns.prev_month = cur_month %}
     {% endif %}
-    <tr>
+    <tr data-affects-balance="{{ entry[6] }}">
       <td data-col="id">{{ entry[0] }}</td>
       <td data-col="timestamp">{{ entry[1] }}</td>
       <td data-col="mese">{{ entry[5] }}</td>
-      <td data-col="category">{{ entry[2] }}</td>
+      <td data-col="category" data-category="{{ entry[2] }}">{{ entry[2] }}{% if not entry[6] %}<small style="display:block">Esclusa dal saldo (categoria rimossa)</small>{% endif %}</td>
       <td data-col="note">{{ entry[3] }}</td>
       <td data-col="amount">{{ "%.2f"|format(entry[4]) }}</td>
       <td data-col="azione">
@@ -167,7 +167,7 @@ function applyFilters() {
       var catCell = row.querySelector('td[data-col="category"]');
       var noteCell = row.querySelector('td[data-col="note"]');
       if (!catCell) return;
-      var cat = catCell.textContent.trim();
+      var cat = catCell.dataset.category;
       var note = noteCell ? noteCell.textContent.toLowerCase() : '';
       var catOk = !filterCat || activeCats.indexOf(cat) !== -1;
       var noteOk = !query || note.indexOf(query) !== -1;
@@ -177,7 +177,7 @@ function applyFilters() {
         headerMatchCount++;
         totalMatched++;
         var amountCell = row.querySelector('td[data-col="amount"]');
-        if (amountCell) {
+        if (amountCell && row.dataset.affectsBalance !== '0') {
           totalAmount += parseFloat(amountCell.textContent) || 0;
         }
       } else {

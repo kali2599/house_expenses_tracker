@@ -1,5 +1,17 @@
 import calendar
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from config import settings
+
+
+def parse_amount(raw):
+    """Parse a finite euro amount and round to cents using decimal arithmetic."""
+    try:
+        amount = Decimal(str(raw))
+        if not amount.is_finite():
+            raise ValueError("Importo non valido.")
+        return float(amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        raise ValueError("Importo non valido.") from None
 
 
 def get_color_for_attribute(attribute, value=None):

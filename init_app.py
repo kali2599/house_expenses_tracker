@@ -43,6 +43,12 @@ def init_app():
             pass
 
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS password_resets (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER UNIQUE NOT NULL REFERENCES users(id),
+            password_hash TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS groups (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE NOT NULL,
