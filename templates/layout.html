@@ -10,15 +10,9 @@
 <div id="nav">
   {% if session.username %}
   <span class="nav-title">House Expenses Tracker</span>
-  <a href="/add-expense" class="{% if request.endpoint == 'add_expense' %}nav-active{% endif %}">Spese</a>
-  <div class="nav-dropdown">
-    <button type="button" class="nav-dropdown-trigger" aria-expanded="false">Analisi ▾</button>
-    <div class="nav-dropdown-content">
-      <a href="/data-analysis/tracking" class="{% if active_view|default('') == 'tracking' %}nav-active{% endif %}">Tracciamento</a>
-      <a href="/data-analysis/comparison" class="{% if active_view|default('') == 'comparison' %}nav-active{% endif %}">Confronto</a>
-      <a href="/data-analysis/history" class="{% if active_view|default('') == 'history' %}nav-active{% endif %}">Storico</a>
-    </div>
-  </div>
+  <a href="{{ url_for('add_expense') }}" class="{% if request.endpoint == 'add_expense' %}nav-active{% endif %}">Dashboard</a>
+  <a href="{{ url_for('data_analysis_comparison') }}" class="{% if active_view|default('') == 'analysis' %}nav-active{% endif %}">Data Analysis</a>
+  <a href="{{ url_for('data_analysis_history') }}" class="{% if active_view|default('') == 'history' %}nav-active{% endif %}">History</a>
   {% if session.role == 'super_admin' %}
   <div class="nav-dropdown">
     <button type="button" class="nav-dropdown-trigger" aria-expanded="false">Amministrazione ▾</button>

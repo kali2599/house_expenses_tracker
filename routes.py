@@ -8,6 +8,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from config.settings import *
 from db.sql_manager import SQLManager, generate_user_db_sql
 from utils import parse_date_bound, get_color_for_attribute, parse_amount
+from default_expenses import normalize_defaults, validate_month, sync_schedules
 
 
 # ─── Users DB ───
@@ -360,89 +361,30 @@ def parse_custom_lists(variabili_raw, fisse_raw, all_cols=None):
 
     return variabili, fisse
 
-def defaults_for_month(sm, month, defaults, username):
-    """Return the subset of fixed defaults valid for a given month.
+def default_rules_for_user(username, defaults=None):
+    raw = get_default_fisse_for_user(username) if defaults is None else defaults
+    return normalize_defaults(raw, get_default_note_for_user(username))
 
-    Defaults apply only from the month AFTER the current real one onwards and
-    only for attributes that are active in that month (so a stale default of a
-    removed attribute never leaks into a month where the attribute is off).
-    """
-    if not defaults:
-        return None
-    if month_tuple(month) <= month_tuple(current_month_key()):
-        return None
-    raw_var, raw_fiss, raw_hist = get_user_attr_meta(username)
-    history = normalize_attribute_history(raw_hist, raw_var, raw_fiss, sm.get_column_names())
-    m_tuple = month_tuple(month)
-    applicable = {}
-    for col, val in defaults.items():
-        info = history.get(col)
-        if info and info['type'] == 'fisso' and attr_active_in(info['periods'], m_tuple):
-            applicable[col] = val
-    return applicable or None
+
+def month_iso(month):
+    year, number = month_tuple(month)
+    return f"{year:04d}-{number:02d}"
 
 
 def sync_default_months(sm, username, defaults=None):
-    """Make fixed-expense defaults authoritative for every existing future month.
-
-    For each active fisso column (> current real month) the cell is set to the
-    current default value (or 0.0 when cleared).  A ``registro_spese`` entry with
-    ``is_default=1`` is created, updated or removed so that defaults also appear
-    in the storico.  Columns that contain user-entered data (any registro entry
-    with ``is_default=0``) are never touched.
-    """
-    if not defaults:
-        defaults = get_default_fisse_for_user(username)
-    defaults = defaults or {}
-    notes = get_default_note_for_user(username)
+    if not username:
+        return
+    rules = default_rules_for_user(username, defaults)
     raw_var, raw_fiss, raw_hist = get_user_attr_meta(username)
     history = normalize_attribute_history(raw_hist, raw_var, raw_fiss, sm.get_column_names())
-    current = current_month_key()
-    for month in sm.get_all_months():
-        if month_tuple(month) <= month_tuple(current):
-            continue
-        m_tuple = month_tuple(month)
-        active_fisse = [col for col, info in history.items()
-                        if info['type'] == 'fisso' and attr_active_in(info['periods'], m_tuple)]
-        if not active_fisse:
-            continue
-        all_entries = sm.get_expenses_for_month(month)
-        manual_cats = {e[2] for e in all_entries if not e[6] and e[7]}
-        default_entries = {e[2]: e for e in all_entries if e[6] and e[7]}
-        year, month_name = month.split('_')
-        month_num = sm._get_month_number(month_name)
-        mese_data = f"{month_num:02d}-{year}"
-        for col in active_fisse:
-            if col in manual_cats:
-                continue
-            target = parse_amount(defaults.get(col, 0.0))
-            note = notes.get(col, 'Default')
-            existing = default_entries.get(col)
-            if existing:
-                old_amt = existing[4]
-                if target == old_amt and existing[3] == note:
-                    continue
-                if target == 0:
-                    sm.cursor.execute("DELETE FROM registro_spese WHERE id = ?", (existing[0],))
-                    sm.update_value_by_attrANDmonth(month, col, 0.0)
-                else:
-                    sm.update_expense_in_registry(existing[0], note, target)
-                    cur = sm.get_value_by_attrANDmonth(month, col)
-                    sm.update_value_by_attrANDmonth(month, col, round(cur + (target - old_amt), 2))
-            else:
-                if target != 0:
-                    sm.insert_expense_in_registry(col, note, target, mese_data, is_default=1)
-                    sm.update_value_by_attrANDmonth(month, col, float(target))
-                elif float(sm.get_value_by_attrANDmonth(month, col)) != 0.0:
-                    sm.update_value_by_attrANDmonth(month, col, 0.0)
-    sm.commit()
+    sync_schedules(sm, rules, history, month_iso(current_month_key()), month_iso,
+                   lambda info, month: info and info['type'] == 'fisso'
+                   and attr_active_in(info['periods'], month_tuple(month)))
 
 
 def ensure_month(sm, month, defaults=None, username=None):
-    applicable = defaults_for_month(sm, month, defaults, username)
     if not sm.check_month_exists(month):
-        notes = get_default_note_for_user(username) if username else {}
-        sm.add_month_entry(month, default_fisse=applicable, default_notes=notes)
+        sm.add_month_entry(month)
     sync_default_months(sm, username, defaults)
 
 
@@ -464,7 +406,18 @@ def expense_dashboard(sm, month, columns, row, editable):
     previous_row = sm.get_data_by_month(previous)
     previous_total = (dict(zip(sm.get_column_names(), previous_row))['uscite_totali']
                       if previous_row else None)
-    return dict(category_history=history, recent_expenses=expenses[:10],
+    recent_limit = request.values.get('recent_limit', '5')
+    if recent_limit not in ('5', '10', '20', '50', 'all'):
+        recent_limit = '5'
+    annual_rows = sm.get_months_data(sm.get_months_list(year))
+    annual_values = [dict(zip(sm.get_column_names(), row)) for row in annual_rows.values() if row]
+    annual = {key: round(sum(row[key] for row in annual_values), 2)
+              for key in ('entrate', 'uscite_totali', 'delta')}
+    annual['year'] = year
+    annual['months'] = len(annual_values)
+    return dict(category_history=history,
+                recent_expenses=expenses if recent_limit == 'all' else expenses[:int(recent_limit)],
+                recent_limit=recent_limit, annual=annual,
                 overview=dict(income=balances.get('entrate', 0), total=balances.get('uscite_totali', 0),
                               fixed=balances.get('uscite_fisse', 0), variable=balances.get('uscite_variabili', 0),
                               balance=balances.get('delta', 0), count=len(expenses),
@@ -1171,7 +1124,11 @@ def register_routes(app):
                             p[1] = effective_from
 
                     defaults = json.loads(user_info[15] or '{}')
-                    if attribute_name in defaults:
+                    if defaults.get('version') == 2:
+                        defaults['expenses'] = [r for r in defaults['expenses'] if r['category'] != attribute_name]
+                        db.execute("UPDATE users SET custom_default_fisse = ? WHERE id = ?",
+                                   (json.dumps(defaults), user_info[0]))
+                    elif attribute_name in defaults:
                         defaults.pop(attribute_name, None)
                         db.execute("UPDATE users SET custom_default_fisse = ? WHERE id = ?",
                                    (json.dumps(defaults), user_info[0]))
@@ -1234,25 +1191,69 @@ def register_routes(app):
                 if history is not None:
                     active_fisse = [a for a in get_active_attrs(history)
                                     if history[a]['type'] == 'fisso']
-                defaults = {}
-                notes = {}
-                for col in active_fisse:
-                    val = request.form.get(f'default_{col}', '').strip()
-                    if val != '':
-                        try:
-                            defaults[col] = parse_amount(val)
-                        except ValueError:
-                            sm.close()
-                            db.close()
-                            flash("Importo default non valido.", "error")
-                            return redirect(url_for('profile', username=username))
-                    note = request.form.get(f'note_{col}', '').strip()
-                    if note:
-                        notes[col] = note
+                try:
+                    rules = default_rules_for_user(username)
+                    known = {r['id']: r for r in rules}
+                    current = month_iso(current_month_key())
+                    if request.form.get('schedule_form') == '1':
+                        fields = [request.form.getlist(name + '[]') for name in
+                                  ('default_id', 'category', 'amount', 'note', 'start', 'end')]
+                        if len({len(values) for values in fields}) != 1:
+                            raise ValueError("Dati incompleti: salva nuovamente le spese.")
+                        updated, seen = [], set()
+                        for rule_id, category, amount, note, start, end in zip(*fields):
+                            if category not in active_fisse:
+                                raise ValueError("Categoria non valida per una spesa fissa.")
+                            previous = known.get(rule_id)
+                            if rule_id and not previous:
+                                raise ValueError("Spesa default non riconosciuta.")
+                            rule_id = rule_id or uuid.uuid4().hex
+                            if rule_id in seen:
+                                raise ValueError("Spesa default duplicata.")
+                            seen.add(rule_id)
+                            if previous and category != previous['category']:
+                                raise ValueError("Per cambiare categoria, rimuovi la spesa e aggiungine una nuova.")
+                            amount = parse_amount(amount)
+                            if amount <= 0:
+                                raise ValueError("L'importo deve essere maggiore di zero.")
+                            # Blank start is reserved for unchanged legacy schedules.
+                            if not start and previous and previous['start'] is None:
+                                start = None
+                            else:
+                                validate_month(start)
+                                if start < current and (not previous or start != previous['start']):
+                                    raise ValueError("Scegli il mese corrente o un mese futuro.")
+                            if end:
+                                validate_month(end)
+                                if end < (start or current) and not (previous and end == previous['end']):
+                                    raise ValueError("La scadenza deve essere successiva o uguale al mese iniziale.")
+                            updated.append(dict(id=rule_id, category=category, amount=amount,
+                                                note=note.strip(), start=start, end=end or None))
+                        defaults = dict(version=2, expenses=updated)
+                        notes = {}
+                    else:
+                        # Compatibility with older clients: one default per category.
+                        defaults, notes = {}, {}
+                        for col in active_fisse:
+                            value = request.form.get(f'default_{col}', '').strip()
+                            if value:
+                                defaults[col] = parse_amount(value)
+                            note = request.form.get(f'note_{col}', '').strip()
+                            if note:
+                                notes[col] = note
+                except ValueError as error:
+                    if sm is not None:
+                        sm.close()
+                    db.close()
+                    flash(str(error), "error")
+                    return redirect(url_for('profile', username=username))
                 db.execute("UPDATE users SET custom_default_fisse = ?, custom_default_fisse_notes = ? WHERE id = ?",
                            (json.dumps(defaults), json.dumps(notes), user_info[0]))
                 db.commit()
                 if sm is not None:
+                    # Saving applies current-month schedules immediately, even if unvisited.
+                    if not sm.check_month_exists(current_month_key()):
+                        sm.add_month_entry(current_month_key())
                     sync_default_months(sm, username, defaults)
                     sm.close()
                 db.close()
@@ -1341,6 +1342,8 @@ def register_routes(app):
                                profile_attributes=profile_attributes,
                                profile_defaults=profile_defaults,
                                profile_notes=profile_notes,
+                               default_schedules=normalize_defaults(profile_defaults, profile_notes) if is_own else [],
+                               schedule_current=month_iso(current_month_key()),
                                removed_attributes=removed_attributes,
                                effective_from=effective_from,
                                current_year=session.get('year'))
@@ -1561,7 +1564,7 @@ def register_routes(app):
                     amounts = [parse_amount(raw) for raw in values]
                 except ValueError as exc:
                     flash(str(exc), "error")
-                    return redirect(url_for('add_expense', month=month, target_user=target_user))
+                    return redirect(url_for('add_expense', month=month, target_user=target_user, recent_limit=request.values.get('recent_limit', '5')))
 
                 ensure_month(sm, month, defaults=default_fisse, username=target_user)
                 mese_data = f"{month_num:02d}-{month.split('_')[0]}"
@@ -1571,7 +1574,7 @@ def register_routes(app):
                         sm.insert_expense_in_registry(attr, note.strip() or 'N/A', amount, mese_data)
                         sm.update_value_by_attrANDmonth(month, attr, round(old_val + amount, 2))
                 flash(f"{len(attributes)} spese aggiunte!", "success")
-                return redirect(url_for('add_expense', month=month, target_user=target_user))
+                return redirect(url_for('add_expense', month=month, target_user=target_user, recent_limit=request.values.get('recent_limit', '5')))
 
             if action == 'select_month':
                 ensure_month(sm, month, defaults=default_fisse, username=target_user)
@@ -1604,6 +1607,7 @@ def register_routes(app):
     # ─── Data Analysis / Comparison ───
 
     @app.route('/data-analysis/comparison', methods=['GET', 'POST'])
+    @app.route('/data-analysis', methods=['GET', 'POST'])
     @login_required
     def data_analysis_comparison():
         target_user = request.args.get('target_user') or request.form.get('target_user') or session['username']
@@ -1670,36 +1674,7 @@ def register_routes(app):
 
         user_variabili = [a for a in history if history[a]['type'] == 'variabile']
         user_fisse = [a for a in history if history[a]['type'] == 'fisso']
-        return render_template('comparison.html', months=all_sorted,
-            selected=selected, sorted_months=sorted_months,
-            rows=rows, month_labels=month_labels,
-            month_short_labels=month_short_labels,
-            visible_users=visible_users, target_user=target_user,
-            user_variabili=user_variabili, user_fisse=user_fisse,
-            active_view='comparison', current_year=year)
-
-
-    # ─── Data Analysis / Tracking ───
-
-    @app.route('/data-analysis/tracking')
-    @login_required
-    def data_analysis_tracking():
-        target_user = request.args.get('target_user') or session['username']
-
-        if target_user != session['username']:
-            sm = get_db_for_user(target_user)
-            if not sm:
-                return redirect(url_for('data_analysis_tracking'))
-        else:
-            sm = get_db()
-
-        visible_users = get_visible_users()
-        year = session.get('year')
-        all_sorted = sm.get_months_list(year)
-
         all_months_data = sm.get_months_data(all_sorted)
-        raw_var, raw_fiss, raw_hist = get_user_attr_meta(target_user)
-        history = normalize_attribute_history(raw_hist, raw_var, raw_fiss, sm.get_column_names())
         trackable_attrs = [a for a in get_canonical_columns(history) if a != 'mese']
         tracking_data = {}
         phys = sm.get_column_names()
@@ -1722,12 +1697,23 @@ def register_routes(app):
             y, mn = m.split('_')
             all_month_labels.append(f"{mn.capitalize()} {y}")
 
-        return render_template('tracking.html',
-            tracking_data=tracking_data, all_month_labels=all_month_labels,
-            trackable_attrs=trackable_attrs,
-            months=all_sorted,
+        return render_template('comparison.html', months=all_sorted,
+            selected=selected, sorted_months=sorted_months,
+            rows=rows, month_labels=month_labels,
+            month_short_labels=month_short_labels,
             visible_users=visible_users, target_user=target_user,
-            active_view='tracking', current_year=year)
+            user_variabili=user_variabili, user_fisse=user_fisse,
+            tracking_data=tracking_data, all_month_labels=all_month_labels,
+            trackable_attrs=trackable_attrs, active_view='analysis', current_year=year)
+
+
+    # ─── Data Analysis / Tracking ───
+
+    @app.route('/data-analysis/tracking', methods=['GET', 'POST'])
+    @login_required
+    def data_analysis_tracking():
+        # Existing tracking links open the combined analysis page.
+        return data_analysis_comparison()
 
 
     # ─── Redirects ───
@@ -1751,6 +1737,7 @@ def register_routes(app):
     # ─── Data Analysis / History ───
 
     @app.route('/data-analysis/history', methods=['GET', 'POST'])
+    @app.route('/history', methods=['GET', 'POST'])
     @login_required
     def data_analysis_history():
         target_user = request.args.get('target_user') or request.form.get('target_user') or session['username']

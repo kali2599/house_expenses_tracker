@@ -1,6 +1,6 @@
 {% extends "layout.html" %}
 {% block content %}
-<h2>Expense History</h2>
+<h2>History</h2>
 
 {% if visible_users|length > 1 %}
 <div class="card" style="margin-bottom:16px">
@@ -15,7 +15,7 @@
 </div>
 {% endif %}
 
-<form method="post" id="history-form">
+<form method="post" id="history-form"><input type="hidden" name="target_user" value="{{ target_user }}">
   <div class="card">
     <h3 style="margin:0 0 12px">Selezione rapida</h3>
     <div class="preset-buttons">
@@ -54,6 +54,7 @@
     <label><input type="checkbox" checked data-col="note" onchange="toggleCol(this)"> Note</label>
     <label><input type="checkbox" checked data-col="amount" onchange="toggleCol(this)"> Amount</label>
   </div>
+  <div class="history-selection-heading"><h3>Attributi</h3><button type="button" id="select-all-attributes" onclick="selectAllCategories()">Seleziona tutti gli attributi</button></div>
   <div class="category-filters" id="category-filters">
     {% set ns_cat = namespace(seen=[]) %}
     {% for entry in entries %}
@@ -126,6 +127,13 @@ document.addEventListener('DOMContentLoaded', function() {
   var ts = document.querySelector('[data-col="timestamp"]');
   if (ts && ts.tagName === 'INPUT') toggleCol(ts);
 });
+
+function selectAllCategories() {
+  document.querySelectorAll('#category-filters .track-toggle-item').forEach(function(chip) {
+    chip.classList.add('selected');
+  });
+  applyFilters();
+}
 
 function toggleCategory(el) {
   el.classList.toggle('selected');

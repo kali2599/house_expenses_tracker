@@ -1,5 +1,7 @@
 {% extends "layout.html" %}
 {% block content %}
+<div class="page-heading"><div><p class="eyebrow">ESPLORA IL TUO BILANCIO</p><h2>Data Analysis</h2><p class="muted">Confronto tra mesi e tracciamento delle categorie, nello stesso spazio.</p></div></div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 {% macro money(value) -%}{{ "%.2f"|format(value) if value is not none else '—' }}{%- endmacro %}
 
 {% if visible_users|length > 1 %}
@@ -16,8 +18,8 @@
 {% endif %}
 
 <details class="section-collapsible" open>
-  <summary>Confronta Mesi</summary>
-  <form method="post" id="compare-form" class="selector-form">
+  <summary>Confronto</summary>
+  <form method="post" action="{{ url_for('data_analysis_comparison') }}" id="compare-form" class="selector-form"><input type="hidden" name="target_user" value="{{ target_user }}">
   <div class="month-grid">
     {% for m in months %}
     {% set parts = m.split('_') %}
@@ -211,7 +213,7 @@
 
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+
 <script>
 var VARIABILI = {{ user_variabili|tojson }};
 var FISSE = {{ user_fisse|tojson }};
@@ -454,4 +456,5 @@ document.addEventListener('DOMContentLoaded', function() {
 </script>
 {% endif %}
 </details>
+{% include '_tracking.html' %}
 {% endblock %}

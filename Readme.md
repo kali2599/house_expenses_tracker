@@ -4,10 +4,11 @@
 Web application per tracciare spese domestiche. Interfaccia Flask + SQLite, UI in italiano.
 
 ## Features
-- **Spese** — Riepilogo mensile di entrate, uscite e saldo, analisi sintetica e ultime 10 spese del mese. Dettaglio dei movimenti per categoria al passaggio del mouse, al focus o al tocco. Inserimento multiplo con categoria, importo e nota.
+- **Dashboard** — Riepilogo mensile di entrate, uscite e saldo, analisi sintetica e ultime spese del mese (5 per default, filtro 10/20/50/tutte) e bilancio annuale. Dettaglio dei movimenti per categoria al passaggio del mouse, al focus o al tocco. Inserimento multiplo con categoria, importo e nota.
 - **Data Analysis / Tracciamento** — Seleziona uno o piu attributi, visualizza andamento su linea chart + tabella dati.
 - **Data Analysis / Confronto** — Griglia mesi multi-selezione, statistiche riassuntive (entrate/uscite/delta), 4 tab: Tabella, Grafici, Analisi per mese, Variazione %.
-- **Data Analysis / Storico** — Storico completo con filtri data, modifica ed eliminazione spese.
+- **History** — Storico completo con filtri data, modifica ed eliminazione spese.
+- **Default spese fisse** — Più spese per categoria, ognuna con importo, descrizione, mese iniziale e scadenza facoltativa (mese finale incluso). Le nuove spese possono partire dal mese corrente o da un mese futuro. Il salvataggio applica le nuove spese del mese corrente una sola volta e aggiorna quelle future. I movimenti già applicati nel mese corrente, i mesi passati e le modifiche manuali nello storico vengono conservati. Il periodo di validità è visibile nel profilo.
 - **Change Year** — Cambia anno di lavoro.
 
 ## Requisiti

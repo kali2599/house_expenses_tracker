@@ -28,7 +28,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-DATA_DIR="data"
+DATA_DIR="../data"
 USER_DB_DIR="$DATA_DIR/user_data"
 USERS_DB="$DATA_DIR/users.db"
 
@@ -71,7 +71,7 @@ done
 
 # ─── Output dir resolution ───
 if [[ -z "$OUTPUT_DIR" ]]; then
-    OUTPUT_DIR="${BACKUP_DIR:-./backups}"
+    OUTPUT_DIR="${BACKUP_DIR:-../backups}"
 fi
 mkdir -p "$OUTPUT_DIR" || { echo "[!] Errore: impossibile creare $OUTPUT_DIR"; exit 1; }
 

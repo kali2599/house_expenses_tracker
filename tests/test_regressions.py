@@ -376,7 +376,7 @@ class RegressionTests(unittest.TestCase):
         self.client.post('/delete-expense', data={'expense_id':self.entries()[0][0]})
         self.assertEqual(self.balances()['uscite_totali'], 0)
 
-    def dashboard_context(self, month=CURRENT, action=None, target='alice'):
+    def dashboard_context(self, month=CURRENT, action=None, target='alice', limit='5'):
         contexts = []
         def capture(sender, template, context, **extra):
             contexts.append(context)
@@ -384,15 +384,15 @@ class RegressionTests(unittest.TestCase):
         try:
             if action:
                 response = self.client.post('/add-expense', data={
-                    'action': action, 'month': month, 'target_user': target})
+                    'action': action, 'month': month, 'target_user': target, 'recent_limit': limit})
             else:
-                response = self.client.get('/add-expense', query_string={'month': month, 'target_user': target})
+                response = self.client.get('/add-expense', query_string={'month': month, 'target_user': target, 'recent_limit': limit})
         finally:
             template_rendered.disconnect(capture, self.app)
         self.assertEqual(response.status_code, 200)
         return contexts[-1], response.get_data(as_text=True)
 
-    def test_dashboard_recent_ten_excludes_income_removed_and_other_months(self):
+    def test_dashboard_recent_five_excludes_income_removed_and_other_months(self):
         for i in range(12):
             self.add('food', str(i + 1))
         self.add('entrate', '100')
@@ -400,7 +400,7 @@ class RegressionTests(unittest.TestCase):
         self.remove('extra')
         self.add('food', '999', month='2026_OTTOBRE')
         context, html = self.dashboard_context()
-        self.assertEqual([e['amount'] for e in context['recent_expenses']], list(range(12, 2, -1)))
+        self.assertEqual([e['amount'] for e in context['recent_expenses']], list(range(12, 7, -1)))
         self.assertEqual(context['overview']['count'], 12)
         self.assertEqual(context['overview']['total'], 78)
         self.assertEqual(context['overview']['balance'], 22)
@@ -462,6 +462,200 @@ class RegressionTests(unittest.TestCase):
                         sm.insert_expense_in_registry(attr, 'Test', 999, '11-2026')
         finally:
             sm.close()
+
+    def save_schedules(self, rules):
+        data = {'action': 'set_default_fisse', 'schedule_form': '1'}
+        for field in ('id', 'category', 'amount', 'note', 'start', 'end'):
+            name = 'default_id' if field == 'id' else field
+            data[name + '[]'] = [str(rule.get(field) or '') for rule in rules]
+        return self.client.post('/profile', data=data)
+
+    def schedules(self):
+        return json.loads(self.central('SELECT custom_default_fisse FROM users WHERE id=?', (self.uid,))[0][0])['expenses']
+
+    def test_multiple_schedules_current_month_and_repeated_save(self):
+        self.add('rent', '7.50')
+        self.save_schedules([dict(category='rent', amount=10.12, note='First', start='2026-11'),
+                             dict(category='rent', amount=20.23, note='Second', start='2026-11')])
+        self.assertEqual(self.balances()['rent'], 37.85)
+        rules = self.schedules()
+        for _ in range(2):
+            self.save_schedules(rules)
+            self.client.get('/add-expense')
+        self.assertEqual(self.balances()['rent'], 37.85)
+        self.assertEqual(len(self.entries()), 3)
+        self.save_schedules(rules + [dict(category='rent', amount=1.01, note='Third', start='2026-11')])
+        self.assertEqual(self.balances()['rent'], 38.86)
+        self.assertEqual(len(self.entries()), 4)
+        self.client.get('/add-expense?month=' + FUTURE)
+        self.assertEqual(self.balances(FUTURE)['rent'], 31.36)
+
+    def test_schedule_inclusive_end_and_future_start_across_year(self):
+        self.save_schedules([dict(category='rent', amount=12.34, start='2026-12', end='2027-01'),
+                             dict(category='rent', amount=5.67, start='2027-01')])
+        self.assertEqual(self.balances()['rent'], 0)
+        for month, expected in [('2026_DICEMBRE', 12.34), ('2027_GENNAIO',18.01), ('2027_FEBBRAIO',5.67)]:
+            self.client.get('/add-expense?month=' + month)
+            self.assertEqual(self.balances(month)['rent'], expected)
+        html = self.client.get('/profile').get_data(as_text=True)
+        self.assertIn('value="2026-12"', html)
+        self.assertIn('value="2027-01"', html)
+        self.assertIn('Senza scadenza', html)
+        self.assertEqual(self.balances('2026_OTTOBRE')['rent'], 0)
+
+    def test_legacy_defaults_and_new_same_category_are_not_duplicated(self):
+        self.client.post('/profile', data={'action':'set_default_fisse', 'default_rent':'10.12', 'note_rent':'Legacy'})
+        # A previously applied current-month legacy default has no schedule ID.
+        sm = SQLManager('data/user_data/alice.db')
+        sm.insert_expense_in_registry('rent', 'Legacy', 10.12, '11-2026', is_default=1)
+        sm.update_value_by_attrANDmonth(CURRENT, 'rent', 10.12)
+        sm.commit()
+        sm.close()
+        self.client.get('/add-expense?month=' + FUTURE)
+        rules = [dict(id='legacy:rent', category='rent', amount=10.12, note='Legacy'),
+                 dict(category='rent', amount=2.34, note='Added', start='2026-11')]
+        self.save_schedules(rules)
+        self.assertEqual(self.balances()['rent'], 12.46)
+        self.assertEqual(self.balances(FUTURE)['rent'], 12.46)
+        self.save_schedules(self.schedules())
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(len(self.entries(FUTURE)), 2)
+
+    def test_schedule_changes_preserve_manual_balances_and_deleted_overrides(self):
+        self.save_schedules([dict(category='rent',amount=10,start='2026-11'),
+                             dict(category='rent',amount=20,start='2026-11')])
+        rules = self.schedules()
+        self.client.get('/add-expense?month=' + FUTURE)
+        # A manual entry in the same category must coexist with managed defaults.
+        self.add('rent', '3.45', month=FUTURE)
+        entries = self.entries(FUTURE)
+        first = next(e for e in entries if e[4] == 10)
+        second = next(e for e in entries if e[4] == 20)
+        self.client.post('/edit-expense', data={'expense_id':first[0], 'nota':'Override', 'importo':'12'})
+        self.client.post('/delete-expense', data={'expense_id':second[0]})
+        rules[0]['amount'], rules[1]['amount'] = 100, 200
+        self.save_schedules(rules)
+        self.client.get('/add-expense?month=' + FUTURE)
+        self.assertEqual(self.balances(FUTURE)['rent'], 15.45)
+        self.assertEqual(len(self.entries(FUTURE)), 2)
+        # Updates apply to managed future rows; current-month charges stay as applied.
+        self.client.get('/add-expense?month=2027_FEBBRAIO')
+        self.assertEqual(self.balances('2027_FEBBRAIO')['rent'], 300)
+        rules[0]['amount'] = 101.23
+        self.save_schedules(rules)
+        self.assertEqual(self.balances('2027_FEBBRAIO')['rent'], 301.23)
+        self.assertEqual(self.balances()['rent'], 30)
+        self.save_schedules([])
+        self.assertEqual(self.balances('2027_FEBBRAIO')['rent'], 0)
+        self.assertEqual(self.balances(FUTURE)['rent'], 15.45)
+
+    def test_schedule_validation_is_atomic_and_ids_are_scoped_to_user(self):
+        self.save_schedules([dict(category='rent', amount=10, start='2026-11')])
+        original = self.schedules()
+        for bad in [dict(category='food',amount=10,start='2026-11'),
+                    dict(category='rent',amount=-1,start='2026-11'),
+                    dict(category='rent',amount='NaN',start='2026-11'),
+                    dict(category='rent',amount=10,start='2026-10'),
+                    dict(category='rent',amount=10,start='2026-13'),
+                    dict(category='rent',amount=10,start='2027-01',end='2026-12'),
+                    dict(id='another-users-id',category='rent',amount=10,start='2026-11')]:
+            self.save_schedules(original + [bad])
+            self.assertEqual(self.schedules(), original)
+            self.assertEqual(self.balances()['rent'], 10)
+        self.save_schedules(original + original)
+        self.assertEqual(self.schedules(), original)
+        self.create_user('bob')
+        self.assertEqual(self.balances(username='bob')['rent'], 0)
+
+    def test_category_removal_clears_all_its_schedules(self):
+        self.save_schedules([dict(category='rent',amount=10,start='2026-11'),
+                             dict(category='rent',amount=20,start='2026-11'),
+                             dict(category='bills',amount=3,start='2026-11')])
+        self.remove('rent')
+        self.assertEqual([r['category'] for r in self.schedules()], ['bills'])
+        self.client.get('/add-expense?month=' + FUTURE)
+        self.assertEqual(self.balances(FUTURE)['rent'], 0)
+        self.assertEqual(self.balances(FUTURE)['bills'], 3)
+
+
+    def test_calendar_rollover_does_not_repeat_preapplied_schedules(self):
+        self.save_schedules([dict(category='rent',amount=10,start='2026-11',end='2026-12')])
+        self.assertEqual(self.balances('2026_DICEMBRE')['rent'], 10)
+        rules = self.schedules()
+        with patch.object(routes, 'current_month_key', return_value='2026_DICEMBRE'):
+            self.client.get('/add-expense?month=2026_DICEMBRE')
+            self.save_schedules(rules)
+            self.assertEqual(self.balances('2026_DICEMBRE')['rent'], 10)
+            self.assertEqual(len(self.entries('2026_DICEMBRE')), 1)
+            self.client.get('/add-expense?month=2027_GENNAIO')
+            self.assertEqual(self.balances('2027_GENNAIO')['rent'], 0)
+        # An expired legacy schedule can still be saved unchanged alongside new ones.
+        self.central('UPDATE users SET custom_default_fisse=? WHERE id=?',
+                     (json.dumps(dict(version=2, expenses=[dict(id='legacy:rent',category='rent',amount=10,note='',start=None,end='2026-11')])), self.uid))
+        with patch.object(routes, 'current_month_key', return_value='2026_DICEMBRE'):
+            rules = self.schedules()
+            self.save_schedules(rules + [dict(category='bills',amount=5,start='2026-12')])
+            self.assertEqual(len(self.schedules()), 2)
+            self.assertEqual(self.balances('2026_DICEMBRE')['bills'], 5)
+
+
+    def test_dashboard_yearly_balance_uses_selected_year_and_account(self):
+        self.add('entrate', '1000')
+        self.add('food', '10.12')
+        self.add('food', '20.23', month='2026_OTTOBRE')
+        self.add('food', '999', month='2027_GENNAIO')
+        self.save_schedules([dict(category='rent',amount=5.45,start='2026-12')])
+        context, _ = self.dashboard_context()
+        self.assertEqual(context['annual']['entrate'], 1000)
+        self.assertEqual(context['annual']['uscite_totali'], 35.8)
+        self.assertEqual(context['annual']['delta'], 964.2)
+        context, _ = self.dashboard_context('2027_GENNAIO')
+        self.assertEqual(context['annual']['year'], 2027)
+        self.assertEqual(context['annual']['uscite_totali'], 1004.45)
+        self.create_user('bob')
+        self.central("UPDATE users SET role='super_admin' WHERE id=?", (self.uid,))
+        context, _ = self.dashboard_context(target='bob')
+        self.assertEqual(context['annual']['delta'], 0)
+        self.assertEqual(context['annual']['uscite_totali'], 0)
+
+    def test_recent_expense_limits_preserve_month_and_safely_validate_input(self):
+        for amount in range(1,13):
+            self.add('food', str(amount))
+        for limit, count in [('5',5),('10',10),('20',12),('50',12),('all',12),('bad',5),('-1',5)]:
+            context, html = self.dashboard_context(limit=limit)
+            self.assertEqual(len(context['recent_expenses']), count)
+            self.assertEqual(context['recent_expenses'][0]['amount'], 12)
+            self.assertIn('name="target_user" value="alice"', html)
+            self.assertIn('name="month" value="2026_NOVEMBRE"', html)
+        context, html = self.dashboard_context(action='select_month', limit='all')
+        self.assertEqual(len(context['recent_expenses']), 12)
+        response = self.add('food','13',recent_limit='10')
+        self.assertIn('recent_limit=10', response.location)
+
+    def test_combined_analysis_navigation_and_legacy_links(self):
+        self.add('food','12.34')
+        for path in ['/data-analysis','/data-analysis/comparison','/data-analysis/tracking']:
+            html=self.client.get(path).get_data(as_text=True)
+            self.assertIn('<h2>Data Analysis</h2>', html)
+            self.assertIn('<summary>Confronto</summary>', html)
+            self.assertIn('<summary>Tracciamento</summary>', html)
+            self.assertIn('chart-tracking',html)
+            self.assertIn('id="tracking-select-all-attributes"',html)
+            self.assertIn('id="tracking-select-all-months"',html)
+            self.assertIn('compare-table',html)
+            self.assertIn('href="/history"',html)
+            self.assertEqual(html.count('src="https://cdn.jsdelivr.net/npm/chart.js'),1)
+            self.assertEqual(self.client.post(path,data={'selected_months':[CURRENT]}).status_code,200)
+        html=self.client.get('/add-expense').get_data(as_text=True)
+        nav=html.split('<div id="nav">')[1].split('<div id="content">')[0]
+        for label in ['Dashboard','Data Analysis','History']:
+            self.assertIn('>'+label+'</a>',nav)
+        self.assertNotIn('>Analisi',nav)
+        for path in ['/history','/data-analysis/history']:
+            html=self.client.post(path,data={'selected_months':[CURRENT], 'start_date':'2026-11','end_date':'2026-11'}).get_data(as_text=True)
+            self.assertIn('<h2>History</h2>',html)
+            self.assertNotIn('id="select-all-months"',html)
+            self.assertIn('id="select-all-attributes"',html)
 
 
 if __name__ == '__main__':

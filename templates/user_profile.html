@@ -206,24 +206,60 @@
     {% if profile_attributes and profile_attributes['fisse'] %}
     <div class="card">
       <h3 style="margin:0 0 6px">Default spese fisse</h3>
-      <p style="font-size:0.85em;color:#64748b;margin:0 0 12px">Dal mese successivo a quello corrente, i mesi non ancora compilati vengono precompilati con questi valori al primo accesso.</p>
-      <form method="post" action="/profile">
-        <input type="hidden" name="action" value="set_default_fisse">
-        <div class="form-grid">
-          {% for attr in profile_attributes['fisse'] %}
-          <div>
-            <label>{{ attr }}</label>
-            <input type="number" step="0.01" min="0" name="default_{{ attr }}"
-                   value="{{ profile_defaults.get(attr, '') if profile_defaults else '' }}"
-                   placeholder="0.00">
-            <input type="text" name="note_{{ attr }}"
-                   value="{{ profile_notes.get(attr, '') if profile_notes else '' }}"
-                   placeholder="Nota" style="margin-top:4px">
-          </div>
+      <p class="muted">Aggiungi più spese per categoria, ognuna con il proprio periodo di validità. Il mese finale è incluso.</p>
+      <p class="muted">Le nuove spese con inizio nel mese corrente vengono applicate al salvataggio. Quelle future si applicano automaticamente al mese scelto. Le spese già applicate nel mese corrente e i mesi passati vengono conservati.</p>
+      {% macro month_menu(field, value='', legacy=false, required=false) %}
+        {% set first_year = schedule_current[:4]|int %}
+        {% set last_year = [first_year + 10, 9999]|min %}
+        <select name="{{ field }}[]" class="default-month-menu" data-last-year="{{ last_year }}" {% if required %}required{% endif %}>
+          <option value="" {% if not value %}selected{% endif %}>{{ 'Dal prossimo mese (esistente)' if legacy else 'Seleziona mese' }}</option>
+          {% if value and (value < schedule_current or value[:4]|int > last_year) %}
+          <option value="{{ value }}" selected>{{ MONTHS_INDEX[value[5:]|int]|capitalize }} {{ value[:4] }}</option>
+          {% endif %}
+          {% for year in range(first_year, last_year + 1) %}
+          <optgroup label="{{ year }}">
+            {% for number, name in MONTHS_INDEX.items() %}
+            {% set key = '%04d-%02d'|format(year, number) %}
+            {% if key >= schedule_current %}<option value="{{ key }}" {% if value == key %}selected{% endif %}>{{ name|capitalize }} {{ year }}</option>{% endif %}
+            {% endfor %}
+          </optgroup>
           {% endfor %}
+          {% if last_year < 9999 %}<option value="__more__">Mostra altri anni…</option>{% endif %}
+        </select>
+      {% endmacro %}
+      {% macro schedule_row(rule=none) %}
+      <fieldset class="default-expense-row">
+        <legend>{{ rule.note or rule.category|replace('_', ' ')|capitalize if rule else 'Nuova spesa' }}</legend>
+        <input type="hidden" name="default_id[]" value="{{ rule.id if rule else '' }}">
+        <div class="default-expense-fields">
+          <label>Categoria
+          {% if rule %}
+            <input type="hidden" name="category[]" value="{{ rule.category }}">
+            <input value="{{ rule.category|replace('_', ' ')|capitalize }}" readonly>
+          {% else %}
+            <select name="category[]">{% for attr in profile_attributes['fisse'] %}<option value="{{ attr }}">{{ attr|replace('_', ' ')|capitalize }}</option>{% endfor %}</select>
+          {% endif %}
+          </label>
+          <label>Importo mensile (€)<input type="number" step="0.01" min="0.01" name="amount[]" value="{{ rule.amount if rule else '' }}" required></label>
+          <label>Descrizione<input name="note[]" value="{{ rule.note if rule else '' }}" placeholder="Es. Netflix, palestra…"></label>
+          <label>Dal mese{{ month_menu('start', (rule.start or '') if rule else schedule_current, legacy=rule and not rule.start, required=not rule or rule.start) }}
+          {% if rule and not rule.start %}<small>Regola esistente: dal prossimo mese. Scegli un mese per cambiarne la decorrenza.</small>{% endif %}</label>
+          <label>Durata<select class="default-duration"><option value="forever" {% if not rule or not rule.end %}selected{% endif %}>Senza scadenza</option><option value="limited" {% if rule and rule.end %}selected{% endif %}>Periodo limitato</option></select></label>
+          <label class="default-end" {% if not rule or not rule.end %}hidden{% endif %}>Fino al mese (incluso){{ month_menu('end', (rule.end or '') if rule else '', required=rule and rule.end) }}</label>
         </div>
-        <button type="submit" style="margin-top:14px">Salva default</button>
+        <div class="default-expense-footer"><span class="default-validity" aria-live="polite">{% if rule %}{{ 'Dal ' ~ rule.start if rule.start else 'Dal prossimo mese (regola esistente)' }}{{ ' al ' ~ rule.end ~ ' (incluso)' if rule.end else ' · senza scadenza' }}{% else %}Dal {{ schedule_current }} · senza scadenza{% endif %}</span><button type="button" class="default-remove">Rimuovi</button></div>
+      </fieldset>
+      {% endmacro %}
+      <form method="post" action="/profile" id="default-expenses-form">
+        <input type="hidden" name="action" value="set_default_fisse">
+        <input type="hidden" name="schedule_form" value="1">
+        <div id="default-expense-rows">{% for rule in default_schedules if rule.category in profile_attributes['fisse'] %}{{ schedule_row(rule) }}{% endfor %}</div>
+        <p id="default-empty" class="muted" {% if default_schedules %}hidden{% endif %}>Nessuna spesa predefinita. Aggiungi la prima spesa.</p>
+        <div class="default-actions"><button type="button" id="add-default-expense">+ Aggiungi spesa</button><button type="submit">Salva default</button></div>
+        <p class="muted">Per modificare il mese corrente dopo l'applicazione, usa lo storico spese. Le modifiche ai default aggiornano i mesi futuri, conservando i movimenti manuali.</p>
       </form>
+      <template id="default-expense-template">{{ schedule_row() }}</template>
+      <script src="{{ url_for('static', filename='js/default_expenses.js') }}" defer></script>
     </div>
     {% endif %}
     {% else %}

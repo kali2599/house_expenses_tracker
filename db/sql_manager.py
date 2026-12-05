@@ -18,7 +18,7 @@ class SQLManager:
             current_triggers = self.cursor.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'update_month_totals'"
             ).fetchone()
-            if not {'is_default', 'affects_balance'} <= registry_cols or not current_triggers:
+            if not {'is_default', 'affects_balance', 'default_expense_id'} <= registry_cols or not current_triggers:
                 try:
                     self.conn.execute("BEGIN IMMEDIATE")
                     if 'is_default' not in registry_cols:
@@ -28,6 +28,9 @@ class SQLManager:
                         self.balance_flags_added = True
                         self.cursor.execute(
                             "ALTER TABLE registro_spese ADD COLUMN affects_balance INTEGER NOT NULL DEFAULT 1")
+                    if 'default_expense_id' not in registry_cols:
+                        self.cursor.execute("ALTER TABLE registro_spese ADD COLUMN default_expense_id TEXT")
+                    self.cursor.execute("CREATE TABLE IF NOT EXISTS applied_defaults (default_id TEXT NOT NULL, month TEXT NOT NULL, PRIMARY KEY(default_id,month))")
                     self._upgrade_totals_triggers()
                     self.conn.commit()
                 except Exception:

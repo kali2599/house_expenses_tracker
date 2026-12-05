@@ -619,3 +619,29 @@ button:disabled { opacity: .4; cursor: default; }
 .table-expand-button > span[aria-hidden="true"] { font-size: 1rem; line-height: .8; }
 .category-table-scroll.show-all { max-height: none; overflow: visible; }
 @media (max-width: 600px) { .category-card-actions { gap: 5px; } .table-expand-button { padding: 6px; } }
+
+/* Recurring expenses: each row has its own inclusive validity period. */
+.default-expense-row { border: 1px solid #dbe3ee; border-radius: 12px; padding: 16px; margin: 18px 0; min-width: 0; background: #f8fafc; }
+.default-expense-row legend { padding: 0 8px; font-weight: 650; color: #334155; }
+.default-expense-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 14px; }
+.default-expense-fields label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.default-expense-fields input, .default-expense-fields select { box-sizing: border-box; width: 100%; min-width: 0; }
+.default-expense-fields small { font-weight: 400; color: #64748b; }
+.default-expense-fields [hidden] { display: none; }
+.default-expense-footer, .default-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+.default-expense-footer { justify-content: space-between; }
+.default-validity { color: #334155; font-size: .9rem; }
+.default-remove { background: white; color: #b91c1c; border: 1px solid #fecaca; }
+.default-expense-fields input[readonly] { background: #eef2f6; color: #475569; }
+
+
+/* Dashboard yearly overview and compact filter controls. */
+.annual-balance { margin-bottom: 20px; }
+.annual-balance-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+.annual-balance-grid strong { display: block; font-size: 1.5rem; margin-top: 6px; overflow-wrap: anywhere; }
+.recent-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.recent-filter label { margin: 0; color: var(--muted); font-size: .85rem; }
+.recent-filter select { width: auto; }
+.history-selection-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.history-selection-heading h3 { margin: 0; }
+@media (max-width: 600px) { .annual-balance-grid { grid-template-columns: 1fr; gap: 14px; } }

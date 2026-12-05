@@ -1,12 +1,12 @@
 {% extends "layout.html" %}
 {% block content %}
 <div class="page-heading">
-  <div><p class="eyebrow">IL TUO BILANCIO, A COLPO D’OCCHIO</p><h2>Spese di {{ month_name|capitalize }} <span>{{ month.split('_')[0] }}</span></h2><p class="muted">Tieni sotto controllo il mese, una spesa alla volta.</p></div>
+  <div><p class="eyebrow">IL TUO BILANCIO, A COLPO D’OCCHIO</p><h2>Dashboard · {{ month_name|capitalize }} <span>{{ month.split('_')[0] }}</span></h2><p class="muted">Tieni sotto controllo il mese, una spesa alla volta.</p></div>
   <div class="page-controls">
     {% if visible_users|length > 1 %}
-    <form method="get"><input type="hidden" name="month" value="{{ month }}"><label for="target-user">Account</label><select id="target-user" name="target_user" onchange="this.form.submit()">{% for u in visible_users %}<option value="{{ u }}" {% if u == target_user %}selected{% endif %}>{{ u }}</option>{% endfor %}</select></form>
+    <form method="get"><input type="hidden" name="recent_limit" value="{{ recent_limit }}"><input type="hidden" name="month" value="{{ month }}"><label for="target-user">Account</label><select id="target-user" name="target_user" onchange="this.form.submit()">{% for u in visible_users %}<option value="{{ u }}" {% if u == target_user %}selected{% endif %}>{{ u }}</option>{% endfor %}</select></form>
     {% endif %}
-    <form method="post"><input type="hidden" name="action" value="select_month"><input type="hidden" name="target_user" value="{{ target_user }}"><label for="selected-month">Mese</label><select id="selected-month" name="month" onchange="this.form.submit()">{% for m in range(1, 13) %}<option value="{{ month.split('_')[0] }}_{{ MONTHS_INDEX[m] }}" {% if m == month_num %}selected{% endif %}>{{ MONTHS_INDEX[m]|capitalize }}</option>{% endfor %}</select></form>
+    <form method="post"><input type="hidden" name="action" value="select_month"><input type="hidden" name="recent_limit" value="{{ recent_limit }}"><input type="hidden" name="target_user" value="{{ target_user }}"><label for="selected-month">Mese</label><select id="selected-month" name="month" onchange="this.form.submit()">{% for m in range(1, 13) %}<option value="{{ month.split('_')[0] }}_{{ MONTHS_INDEX[m] }}" {% if m == month_num %}selected{% endif %}>{{ MONTHS_INDEX[m]|capitalize }}</option>{% endfor %}</select></form>
   </div>
 </div>
 
@@ -15,6 +15,15 @@
   <section class="overview-card"><span class="metric-label"><span class="metric-icon expense-icon" aria-hidden="true">↗</span> Uscite del mese</span><strong>€ {{ "%.2f"|format(overview.total) }}</strong><span class="muted">{{ overview.count }} spese · {{ overview.defaults }} da default</span></section>
   <section class="overview-card balance-card"><span class="metric-label"><span class="metric-icon" aria-hidden="true">=</span> Saldo del mese</span><strong class="{{ 'delta-positivo' if overview.balance >= 0 else 'delta-negativo' }}">€ {{ "%.2f"|format(overview.balance) }}</strong><span class="muted">Entrate meno uscite</span></section>
 </div>
+
+<section class="card annual-balance" aria-labelledby="annual-balance-title">
+  <div class="section-heading"><div><h3 id="annual-balance-title">Bilancio annuale {{ annual.year }}</h3><p class="muted">Tutti i mesi registrati dell’anno, incluse le spese programmate nei mesi futuri.</p></div></div>
+  <div class="annual-balance-grid">
+    <div><span class="metric-label">Entrate dell’anno</span><strong class="entrate">€ {{ "%.2f"|format(annual.entrate) }}</strong></div>
+    <div><span class="metric-label">Uscite dell’anno</span><strong>€ {{ "%.2f"|format(annual.uscite_totali) }}</strong></div>
+    <div><span class="metric-label">Saldo dell’anno</span><strong class="{{ 'delta-positivo' if annual.delta >= 0 else 'delta-negativo' }}">€ {{ "%.2f"|format(annual.delta) }}</strong></div>
+  </div>
+</section>
 
 <section class="month-insights" aria-label="Analisi del mese">
   <div><span class="metric-label">Composizione delle uscite</span><div class="expense-split"><span>Fisse <b>€ {{ "%.2f"|format(overview.fixed) }}</b></span><span>Variabili <b>€ {{ "%.2f"|format(overview.variable) }}</b></span></div>
@@ -39,7 +48,8 @@
     </section>
 
     <section class="card recent-card">
-      <div class="section-heading"><div><h3>Ultime spese</h3><p class="muted">Le ultime 10 del mese selezionato, incluse quelle da default.</p></div><a class="text-link" href="{{ url_for('data_analysis_history', target_user=target_user, start_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num), end_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num)) }}">Storico completo ↗</a></div>
+      <div class="section-heading"><div><h3>Ultime spese</h3><p class="muted">Movimenti del mese selezionato, incluse le spese da default.</p></div><a class="text-link" href="{{ url_for('data_analysis_history', target_user=target_user, start_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num), end_date=month.split('_')[0] ~ '-' ~ '%02d'|format(month_num)) }}">History ↗</a></div>
+      <form method="get" class="recent-filter"><input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="target_user" value="{{ target_user }}"><label for="recent-limit">Righe da mostrare</label><select id="recent-limit" name="recent_limit" onchange="this.form.submit()">{% for value, label in [('5','5'),('10','10'),('20','20'),('50','50'),('all','Tutte')] %}<option value="{{ value }}" {% if recent_limit == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></form>
       {% if recent_expenses %}<ol class="recent-list">{% for entry in recent_expenses %}<li><span class="transaction-icon" aria-hidden="true">↗</span><div class="transaction-detail"><strong>{{ entry.category|replace('_', ' ')|capitalize }} {% if entry.is_default %}<span class="default-badge">Default</span>{% endif %}</strong><p>{{ entry.note }}</p><small class="muted">Registrata il {{ entry.timestamp[8:10] }}/{{ entry.timestamp[5:7] }}/{{ entry.timestamp[:4] }} · {{ entry.timestamp[11:16] }}</small></div><strong class="transaction-amount">€ {{ "%.2f"|format(entry.amount) }}</strong></li>{% endfor %}</ol>
       {% else %}<div class="dashboard-empty"><span aria-hidden="true">＋</span><h4>Il mese comincia da qui</h4><p class="muted">Aggiungi la prima spesa: ritroverai qui le ultime voci.</p></div>{% endif %}
     </section>
@@ -48,7 +58,7 @@
   <aside class="card expense-entry" id="expense-card" aria-labelledby="entry-title">
     <span class="eyebrow">AGGIUNGI UN MOVIMENTO</span><h3 id="entry-title">Una nuova spesa</h3><p class="muted">Stai registrando in {{ month_name|capitalize }} {{ month.split('_')[0] }}.</p>
     <form method="post" id="expense-form">
-      <input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="target_user" value="{{ target_user }}">
+      <input type="hidden" name="recent_limit" value="{{ recent_limit }}"><input type="hidden" name="month" value="{{ month }}"><input type="hidden" name="target_user" value="{{ target_user }}">
       <div id="expense-boxes"><div class="expense-box"><div class="box-header"><span class="box-number">Voce 1</span><button type="button" class="remove-btn" aria-label="Rimuovi voce 1" onclick="removeExpenseBox(this)">×</button></div>
         <div class="box-fields"><label class="field-group">Categoria<select name="attribute[]">{% for attr in user_editable %}<option value="{{ attr }}" {% if loop.index == 2 %}selected{% endif %}>{{ attr|replace('_', ' ')|capitalize }}</option>{% endfor %}</select></label><label class="field-group">Importo (€)<input type="number" step="0.01" name="value[]" placeholder="0.00" required></label><label class="field-group">Nota <span class="muted">· facoltativa</span><input type="text" name="nota[]" placeholder="Es. spesa al supermercato"></label></div>
       </div></div>
